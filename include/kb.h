@@ -231,6 +231,7 @@ __asm__(
     ".set KB_CR4_PAE,        0x00000020\n"
     ".set KB_EFER_MSR,       0xC0000080\n"
     ".set KB_EFER_LME,       0x00000100\n"
+    /* 32 位入口：Multiboot header、初始 GDT 和 32/64 位切换。 */
     ".section .text.boot, \"ax\", @progbits\n"
     ".code32\n"
     ".balign 4\n"
@@ -299,6 +300,7 @@ __asm__(
     "    cli\n"
     "    hlt\n"
     "    jmp .Lhang\n"
+    /* 初始 GDT、页表、保存的 Multiboot 参数和引导栈数据。 */
     ".section .data.boot, \"aw\", @progbits\n"
     ".balign 4\n"
     "kb_x86_64_saved_magic:\n"
@@ -350,6 +352,7 @@ __asm__(
     "    .quad 0xFEC00000 | 0x9B\n"
     "    .quad 0xFEE00000 | 0x9B\n"
     "    .zero 8 * 8\n"
+    /* 16 KiB bootstrap stack；由启动代码清零后重新设置 RSP。 */
     ".section .bss, \"aw\", @nobits\n"
     ".balign 16\n"
     ".globl kb_x86_64_boot_stack_bottom\n"
@@ -357,6 +360,7 @@ __asm__(
     "kb_x86_64_boot_stack_bottom:\n"
     "    .space 16384\n"
     "kb_x86_64_boot_stack_top:\n"
+    /* AP trampoline 的固定低地址和 mailbox 布局（与 C 端宏一致）。 */
     ".set KB_X86_64_AP_TRAMPOLINE_PHYS, 0x00007000\n"
     ".set KB_X86_64_AP_MAILBOX_PHYS, 0x00007F00\n"
     ".set KB_X86_64_AP_MAILBOX_STACK_TOP_OFF, 0\n"
@@ -366,6 +370,7 @@ __asm__(
     ".extern kb_x86_64_boot_pml4\n"
     ".extern kb_x86_64_boot_gdtr64\n"
     ".extern kb_x86_64_ap_boot\n"
+    /* AP 实模式入口：复制到 0x7000，由 SIPI 进入，随后切到 mailbox 栈。 */
     ".section .text.ap_tramp, \"ax\", @progbits\n"
     ".code16\n"
     ".balign 16\n"
@@ -449,6 +454,7 @@ __asm__(
     "    .long KB_X86_64_AP_TRAMPOLINE_PHYS + (kb_ap_gdt - kb_x86_64_ap_trampoline_start)\n"
     ".globl kb_x86_64_ap_trampoline_end\n"
     "kb_x86_64_ap_trampoline_end:\n"
+    /* 恢复 C 编译器预期的 .text 段和 64 位汇编模式。 */
     ".section .text\n"
     ".code64\n"
 );

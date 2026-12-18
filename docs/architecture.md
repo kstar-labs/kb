@@ -60,22 +60,10 @@ boot info 中 `virt_mode` 固定为 `KB_VIRT_NONE`。
 
 ```text
 kboot-lab/
-├── include/kb/
-│   ├── kb.h          # 通用 API、boot info、CPU info、feature/virt 枚举
-│   ├── config.h      # KB_CONFIG_DEBUG、KB_CONFIG_CPU_COUNT 等编译期配置
-│   ├── debug.h       # 早期调试输出接口
-│   └── x86_64.h      # x86_64 初始 GDT/页表/引导栈等架构资源
-├── arch/x86_64/
-│   ├── entry.S       # Multiboot1 入口，32→64 位，BSS 清零，调用 C 侧 bootstrap
-│   ├── boot.c        # Multiboot 校验、boot info 构造、payload handoff
-│   ├── internal.h    # x86_64 内部接口和 AP/mailbox 常量
-│   ├── multiboot.h   # kb 消费的最小 Multiboot1 结构
-│   ├── ap.c          # xAPIC INIT/SIPI、低地址 trampoline 准备、kb_cpu_start
-│   ├── ap_trampoline.S
-│   ├── debug.c       # QEMU COM1 早期调试
-│   └── power.c       # QEMU reset/poweroff
+├── include/kb.h      # 单头：公共 API、boot info、C 实现、x86_64 启动内联汇编
+├── kpackage.toml     # kpm 包：一个 artifact include/kb.h，依赖 ktypes
 ├── docs/architecture.md
-├── Makefile          # 当前只做 x86_64 源文件编译检查
+├── Makefile          # 单头 freestanding 编译检查（一个 C 翻译单元）
 └── README.md
 ```
 
@@ -83,11 +71,17 @@ kboot-lab/
 `NORETURN`、`offsetof`、`PACKED` 等宏。目标构建在 include 路径中提供
 `ktypes.h`，并传入 `KB_CONFIG_*` 编译宏。
 
-当前阶段的验证路径是 kt-demo：kt-demo 的 `kb/` 中保留了同源原型，并以
-`kb_payload_entry()` 接入自己的内核。`kboot-lab` 是该原型的独立抽取仓库；
-尚未做成 kpm 包。`kb` 的 C/汇编源码需要和 payload 的链接脚本一起编译，
-因此它的接入模型不是普通的单头库；是否改为 kpm 源文件包、或者引入专用的
-boot target，是后续打包时需要决定的事情。
+当前实现是**单头库**：`include/kb.h` 在一个文件中同时提供公共 API、C 实现和
+x86_64 启动内联汇编。消费者在恰好一个 C 翻译单元定义 `KB_IMPLEMENTATION` 后
+include 该头，即可生成 C 实现和启动段；不需要独立 `.S` 或 kernel 侧源文件清单，
+也不发布 linker 文件。启动入口段的位置、边界符号和用户自定义输出段仍由
+payload 的 linker script 决定。
+
+kpm 包 `kb` 只有一个 artifact `include/kb.h`，声明依赖 `ktypes`；当前 target
+support 为 `arch=x86_64`、`platform=qemu-q35`、`boot=multiboot1`。`kt-demo` 通过
+kpm 消费它，并在自己的 `ports/kb/kb_impl.c` 中定义 `KB_IMPLEMENTATION`。当增加
+AArch64 / RISC-V 实现时，需要同时扩展 `kb.h` 的编译分支和 `kpackage.toml` 的
+support 列表。
 
 ## 3. Boot info ABI v1
 
@@ -197,7 +191,7 @@ provider。
 QEMU Multiboot1 loader
   │ EAX=0x2BADB002, EBX=multiboot info physical address
   ▼
-entry.S: _start (32-bit, .text.boot)
+kb.h 内的 x86_64 启动汇编: _start (32-bit, .text.boot)
   │ 保存 magic/info；加载最小 GDT 和 bootstrap stack
   │ 可选 K 心跳
   │ 打开 PAE；CR3=kb_x86_64_boot_pml4；打开 EFER.LME；CR0.PG
@@ -213,10 +207,10 @@ kb_x86_64_bootstrap(magic, info_phys)
 kb_payload_entry(&kb_boot_info)
 ```
 
-`entry.S` 的 Multiboot header 在 `.text.boot` 开头，并提供 `_skernel`、
+`kb.h` 生成的 Multiboot header 在 `.text.boot` 开头，并提供 `_skernel`、
 `_edata`、`_ebss` 等地址字段，因此链接器必须把 `.text.boot` 和 `.data.boot`
 放在 QEMU 可加载的物理地址处。当前 kt-demo 链接在 0x200000 并使用恒等映射；
-`kb` 的独立仓库目前只做编译检查，完整链接由消费方提供。
+`kb` 的独立仓库只做单头编译检查，完整链接由消费方提供。
 
 ### 4.2 初始地址空间
 
@@ -233,7 +227,7 @@ payload 在进入自己的内存管理阶段后可以替换 PML4/页表；在此
 
 ### 4.3 Boot info 构造
 
-`boot.c` 消费 Multiboot1 的最小字段：
+`kb.h` 的 C 实现消费 Multiboot1 的最小字段：
 
 - `MEM_MAP`：逐项读取 `size`，校验步长和长度，转换为
   `kb_memory_region`；类型 1..5 对应 usable/reserved/ACPI reclaim/ACPI NVS/
@@ -253,7 +247,7 @@ payload 在进入自己的内存管理阶段后可以替换 PML4/页表；在此
 
 这是面向初级开发者的 bring-up 开关，编译期生效：
 
-- `KB_CONFIG_DEBUG=1` 时，`entry.S` 在 32 位入口后输出原始字符 `K`，进入
+- `KB_CONFIG_DEBUG=1` 时，`kb.h` 内嵌的 x86_64 入口汇编在 32 位入口后输出原始字符 `K`，进入
   64 位长模式后输出 `L`；
 - C 层在 UART 初始化后输出可读摘要，例如：
   `kb: platform=qemu-q35 cpu_count=... memory_regions=...`；
@@ -395,25 +389,23 @@ AArch64/RISC-V 使用 “FDT 透传 + 目标 profile/按需小解析” 的过�
 
 ### 9.1 已验证
 
-- kt-demo 在 QEMU q35 下以 `SMP=1/4/8` 启动；
+- kt-demo 通过 kpm 消费单头 artifact；在 QEMU q35 下以 `SMP=1/4/8` 启动；
 - x86_64 Multiboot1 路径、C handoff、boot info 字段和版本/size 校验；
 - x86_64 AP INIT/SIPI 启动；4/8 CPU 的 scheduler/用户态回归通过；
 - `KB_CONFIG_DEBUG=1/0` 编译期切换；
 - `kb_system_reset()` 和 `kb_system_poweroff()` 在 QEMU 下的手动验证。
 
-验证环境是本机 QEMU 和 kt-demo 的测试 harness；`kboot-lab` 目前没有独立的
-启动 payload/test runner。该仓库的 Makefile 只做 freestanding 编译检查。
+验证环境是本机 QEMU 和 kt-demo 的测试 harness；`kboot-lab` 没有独立的启动
+payload/test runner，仓库的 Makefile 只做单头 freestanding 编译检查。
 
 ### 9.2 后续顺序
 
-1. 决定 `kb` 的 kpm 接入/打包形态；把 kt-demo 的验证与独立仓库的源码关系
-   收敛为单一来源；
-2. QEMU AArch64：入口（EL2/EL1）、FDT 透传、PSCI CPU_ON/SYSTEM_OFF/SYSTEM_RESET、
-   PL011 早期调试；
-3. AArch64 VHE：仅在 EL2 路径实现，单独开关和验证；
-4. QEMU RISC-V 64：OpenSBI 后 S-mode 入口、SBI HSM/SRST、FDT 透传、调试输出；
-5. 运行期 CPU/memory 发现：ACPI MADT（x86_64）或 FDT（AArch64/RISC-V）按需评估；
-6. 自动化 poweroff/reset 与多架构 boot smoke test。
+1. QEMU AArch64：入口（EL2/EL1）、FDT 透传、PSCI CPU_ON/SYSTEM_OFF/SYSTEM_RESET、
+   PL011 早期调试；同时扩展 `kb.h` 和 kpm support；
+2. AArch64 VHE：仅在 EL2 路径实现，单独开关和验证；
+3. QEMU RISC-V 64：OpenSBI 后 S-mode 入口、SBI HSM/SRST、FDT 透传、调试输出；
+4. 运行期 CPU/memory 发现：ACPI MADT（x86_64）或 FDT（AArch64/RISC-V）按需评估；
+5. 自动化 poweroff/reset 与多架构 boot smoke test。
 
 ## 10. 术语
 
