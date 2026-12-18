@@ -61,26 +61,23 @@ $(BUILD_DIR)/obj/%.S.o: %.S $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(SINGLE_HEADER): $(KB_PUBLIC_HEADERS) $(KB_INTERNAL_HEADERS) $(KB_C) $(KB_ASM) tools/amalgamate.py kpackage.toml Makefile
-	@mkdir -p $(dir $@)
-	$(PYTHON) tools/amalgamate.py --output $@
-
-$(BUILD_DIR)/obj/kb_single_header.o: $(SINGLE_HEADER) $(CONFIG_STAMP)
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -DKB_IMPLEMENTATION -x c -c $(SINGLE_HEADER) -o $@
-
 .PHONY: all single-header check check-modules check-single-header clean FORCE
 
 all: check
 
-single-header: $(SINGLE_HEADER)
+# 发布生成器必须每次运行；不依赖 build 目录中的旧产物。
+single-header:
+	@mkdir -p $(dir $(SINGLE_HEADER))
+	$(PYTHON) tools/amalgamate.py --output $(SINGLE_HEADER)
 
 check: check-modules check-single-header
 
 check-modules: $(KB_OBJS) $(KB_ASM_OBJS)
 	@echo "kb x86_64 modular compile check: OK"
 
-check-single-header: $(BUILD_DIR)/obj/kb_single_header.o
+check-single-header: single-header $(CONFIG_STAMP)
+	@mkdir -p $(dir $(BUILD_DIR)/obj/kb_single_header.o)
+	$(CC) $(CFLAGS) -DKB_IMPLEMENTATION -x c -c $(SINGLE_HEADER) -o $(BUILD_DIR)/obj/kb_single_header.o
 	@echo "kb x86_64 single-header compile check: OK"
 
 FORCE:
