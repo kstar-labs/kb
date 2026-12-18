@@ -12,7 +12,13 @@ U-Boot/OpenSBI。当前阶段只实现 QEMU x86_64；QEMU AArch64 和 RISC-V 64 
 
 - **源码形态**：`include/kb/` 和 `arch/x86_64/` 是正常的多文件库结构；
   `make single-header` 通过 `tools/amalgamate.py` 生成发布用单头
-  `build/single-header/kb.h`，kpm artifact 只有 `include/kb.h` 一个文件。
+  `build/single-header/kb.h`，并复制 `linker/kb_boot.ld` 作为链接器片段。
+  kpm 最终发布 `include/kb.h` 和 `linker/kb_boot.ld` 两个 artifact。
+- **地址模型**：x86_64 支持物理加载地址 `KB_LOAD_BASE` 与虚拟偏移
+  `KB_VMA_OFFSET` 分离。identity（offset=0）和 high-half 都支持；高地址模式
+  下启动代码在分页前只使用 linker fragment 提供的 `__kb_pa_*` 物理别名，
+  分页后切换到链接 VMA。`kt-demo` 的低地址 target 和高地址 smoke target
+  分别覆盖两种模式。
 - **QEMU q35 x86_64 / Multiboot1**：已实现。原型先在 `kt-demo` 中开发并运行，
   在 1/4/8 CPU 下通过启动回归；现在 `kt-demo` 通过 kpm 消费本仓库。
 - **早期调试**：编译期开关 `KB_CONFIG_DEBUG`，x86_64 直接在 COM1 输出原始
@@ -25,9 +31,11 @@ U-Boot/OpenSBI。当前阶段只实现 QEMU x86_64；QEMU AArch64 和 RISC-V 64 
 - **QEMU AArch64 / RISC-V 64**：尚未实现。
 - **AArch64 VHE**：可选设计目标，尚未实现。
 
-本仓库是正常模块化源码；单头只在发布时生成，不是源文件。kpm 的
-`[generate]` 阶段运行 `make single-header`，产物映射为 vendor 里的
-`kb/include/kb.h`。完整设计、边界、boot info ABI、平台限制和下一步见
+本仓库是正常模块化源码；单头和 linker fragment 在发布包装时生成，不把
+生成后的 `include/kb.h` 当作源文件。kpm 的 `[generate]` 阶段运行
+`make single-header`，产物映射为 vendor 里的
+`kb/include/kb.h` 和 `kb/linker/kb_boot.ld`。完整设计、地址模型、边界、
+boot info ABI、平台限制和下一步见
 [docs/architecture.md](docs/architecture.md)。
 
 ## 目录
@@ -36,6 +44,7 @@ U-Boot/OpenSBI。当前阶段只实现 QEMU x86_64；QEMU AArch64 和 RISC-V 64 
 include/kb/         公共头：API、boot info、debug 接口、x86_64 资源声明
 arch/x86_64/        entry.S/AP trampoline、boot/ap/debug/power C 实现、内部头
 tools/amalgamate.py 把模块化源码生成单头发布文件
+linker/kb_boot.ld   x86_64 boot linker fragment 源文件
 docs/architecture.md
 kpackage.toml       kpm 包：generator + artifact；依赖 ktypes
 Makefile            模块编译检查 + single-header 生成/检查
@@ -46,12 +55,12 @@ Makefile            模块编译检查 + single-header 生成/检查
 ## 编译检查
 
 本仓库目前还不是独立的可启动 image：它需要 payload 和链接脚本一起链接。
-源码可以分别按模块编译；发布单头由 generator 生成：
+源码可以分别按模块编译；发布文件由 generator 生成：
 
 ```sh
 # 并排仓库布局：../ktypes/include
-make check                    # 模块编译 + 生成单头并编译检查
-make single-header            # 只生成 build/single-header/kb.h
+make check                    # 模块编译 + 生成发布文件并编译单头
+make single-header            # 生成 build/single-header/{kb.h,kb_boot.ld}
 
 # 显式指定 ktypes 和编译期配置
 make check KB_CONFIG_DEBUG=1 KB_CONFIG_CPU_COUNT=4 \
@@ -65,16 +74,31 @@ Makefile 中把这些配置追加为编译宏。
 
 ## 接入约定
 
-对最终消费者来说，kpm 包 `kb` 只有一个生成 artifact `include/kb.h`。消费者需要：
+对最终消费者来说，kpm 包 `kb` 发布两个 artifact：
+`include/kb.h` 和 `linker/kb_boot.ld`。消费者需要：
 
-1. 通过 kpm 使用包（当前 support 为 `x86_64/qemu-q35/multiboot1`），或使用
-   `make single-header` 生成的单头；
+1. 通过 kpm 使用包（当前 support 为 `x86_64/qemu-q35/multiboot1`）；
+   kpm 会把 `.ld` artifact 所在目录放进一个自动生成的 link prelude，payload
+   的 link script 可以直接写 `INCLUDE "kb_boot.ld"`；
 2. 在恰好一个 C 翻译单元定义 `KB_IMPLEMENTATION` 并 include `kb.h`，其它翻译
    单元只 include `kb.h`；
-3. 提供 ELF 入口 `_start` 对应的链接布局，尤其是 `.text.boot`、`.data.boot`
-   和 `_skernel`/`_edata`/`_ebss`（x86_64 Multiboot 目标）；
+3. 通过 target config/链接器符号提供 `KB_LOAD_BASE` 和 `KB_VMA_OFFSET`；
+   payload link script 设置
+   `. = KB_LOAD_BASE + KB_VMA_OFFSET; _skernel = .;`，然后
+   `INCLUDE "kb_boot.ld"`，并定义 `_edata`、`_ebss`、`__bss_start`、
+   `__bss_end`。高地址构建时，payload 自己的输出段必须使用
+   `AT(ADDR(section) - KB_VMA_OFFSET)`；
 4. 定义 `void kb_payload_entry(const struct kb_boot_info *info)`；
-5. 提供 `ktypes.h` 的 include 路径，并按目标传入 `KB_CONFIG_*`。
+5. 提供 `ktypes.h` 的 include 路径，并按目标传入 `KB_CONFIG_*` 和匹配 VMA
+   的 x86_64 code model（identity 常用 `-mcmodel=small`，
+   `0xffff800000000000` 一类高地址常用 `-mcmodel=large`）；
+6. 若直接 `make` 而不经 kpm，payload 自己的构建需要生成等价的
+   `SEARCH_DIR` 或 `-T <prelude>` 前导脚本，让 ld 找到 `kb_boot.ld`。
+
+`kb_boot.ld` 提供物理别名和地址约束断言，例如 `__kb_pa_boot_pml4`、
+`__kb_vma_offset`、`__kb_high_pml4_index`。kb 的 Multiboot header 使用这些
+物理别名；`_skernel`、`_start`、`GDT/PML4/stack` 符号则是链接 VMA。高地址
+构建时不能把 `_skernel` 直接当作物理地址。
 
 x86_64 当前额外导出初始 GDT、PML4 和 bootstrap stack：
 
@@ -85,14 +109,24 @@ extern uint8_t kb_x86_64_boot_stack_bottom[];
 extern uint8_t kb_x86_64_boot_stack_top[];
 ```
 
-这些是过渡性的架构资源；payload 的 TSS 和用户页表可以使用它们，完整所有权
-模型在后续版本中收敛。
+这些符号在 payload 的链接地址空间中解析；高地址构建时它们是 VMA，不能直接
+写入 CR3/GDTR。这些是过渡性的架构资源；payload 的 TSS 和用户页表可以使用
+它们，完整所有权模型在后续版本中收敛。
+
+高地址模式下，`struct kb_boot_info` 本身及其指针字段都是 handoff 后的 VMA；
+`memory_regions` 数组里的 base/size 仍表示物理地址/长度。kb 会把 Multiboot
+的 cmdline、loader name 和 firmware data 指针转换成对应的高地址别名。
 
 ## 已知限制
 
 - x86_64 平台 profile 固定为 `qemu-q35`，CPU 数量来自编译期
   `KB_CONFIG_CPU_COUNT`，APIC ID 按连续编号假设；
-- 初始页表只覆盖 0..1 GiB；
+- 初始页表覆盖物理 0..1 GiB；高地址模式额外建立
+  `[KB_VMA_OFFSET, KB_VMA_OFFSET + 1 GiB)` 的直接映射。`KB_VMA_OFFSET`
+  必须 2 MiB 对齐，且 1 GiB 映射窗口不能跨越 512 GiB 的 PML4 边界；镜像
+  和 BSS 必须落在物理 1 GiB 内；
+- 高地址模式是固定链接地址的模型，不支持 KASLR 或运行期重定位；payload
+  必须使用与链接 VMA 匹配的 code model；
 - xAPIC MMIO、BSP LAPIC 已初始化是 `kb_cpu_start()` 的前置条件；
 - 复位/关机只针对 QEMU q35；
 - 尚未实现 AArch64、RISC-V、VHE、ACPI 或 FDT 解析；

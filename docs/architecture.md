@@ -76,7 +76,8 @@ kboot-lab/
 │   ├── debug.c       # QEMU COM1 早期调试
 │   └── power.c       # QEMU reset/poweroff
 ├── tools/amalgamate.py  # 生成发布用单头
-├── kpackage.toml     # kpm 包：generator + 唯一 artifact
+├── linker/kb_boot.ld # x86_64 boot linker fragment 源文件
+├── kpackage.toml     # kpm 包：generator + 两个 artifact
 ├── docs/architecture.md
 ├── Makefile          # 模块编译检查 + single-header 生成/检查
 └── README.md
@@ -87,19 +88,56 @@ kboot-lab/
 `ktypes.h`，并传入 `KB_CONFIG_*` 编译宏。
 
 源码保持模块化架构；发布时 `tools/amalgamate.py` 把公共头、内部头、C 源和
-两个汇编源合并为单个 `build/single-header/kb.h`。生成的单头里，x86_64 汇编
-以文件作用域的 `__asm__` 形式嵌入，C 实现和声明以 `KB_IMPLEMENTATION` 为边界；
-模块化源中的 include 不会泄漏到单头。kpm 包使用 `[generate]` 调用
-`make single-header`，并只发布 `include/kb.h` 这一个 artifact。
+两个汇编源合并为单个 `build/single-header/kb.h`，Makefile 同时把
+`linker/kb_boot.ld` 复制到发布目录。生成的单头里，x86_64 汇编以文件作用域的
+`__asm__` 形式嵌入，C 实现和声明以 `KB_IMPLEMENTATION` 为边界；模块化源中的
+include 不会泄漏到单头。kpm 包使用 `[generate]` 调用 `make single-header`，
+发布 `include/kb.h` 和 `linker/kb_boot.ld` 两个 artifact。
 
 `kt-demo` 通过 kpm 消费生成后的单头，并在 `ports/kb/kb_impl.c` 中定义
 `KB_IMPLEMENTATION`。linker script 仍由 payload 持有：入口段位置、边界符号和
-用户自定义输出段不在 kb 包内。
+用户自定义输出段不在 kb 包内。kpm 会把已发布 `.ld` artifact 的目录放进自动
+生成的 linker search prelude，所以 payload 的 link script 可以直接写
+`INCLUDE "kb_boot.ld"`。
+
+### 2.1 地址模型
+
+x86_64 把物理加载地址和虚拟链接地址分开建模：
+
+```text
+KB_LOAD_BASE  = 物理加载基址（target/loader 语义）
+KB_VMA_OFFSET = VA - PA
+VA_BASE       = KB_LOAD_BASE + KB_VMA_OFFSET
+```
+
+- 整个 payload 镜像按 `VA_BASE` 链接；高地址构建时，payload 自己的输出段用
+  `AT(ADDR(section) - KB_VMA_OFFSET)` 把 LMA 留在物理地址空间。
+- payload 的 `_skernel`、`_start`、`_edata`、`_ebss` 和 C 指针使用 VMA。
+- `kb_boot.ld` 为 boot 阶段提供 `__kb_pa_*` 物理别名，并断言物理映像布局、
+  对齐和 1 GiB 初始映射范围。Multiboot header 的地址字段使用这些物理别名，
+  而不是直接使用 VMA。
+- 32 位和 64 位分页前的代码只使用物理别名；高地址模式下顺序为：在物理地址
+  建立 low identity + high direct-map 页表 -> 打开分页 -> 在物理地址运行
+  64 位 stub -> 跳到 VMA 的 64 位入口 -> 加载高地址 GDT/栈、清 BSS、调用 C。
+- 高地址模式的 C 代码必须使用与 VMA 匹配的 code model；固定链接地址，不支持
+  运行期 KASLR/重定位。
+- `struct kb_boot_info` 本身及其指针字段指向 handoff 后的 VMA；
+  `memory_regions` 数组里的 base/size 仍是物理地址/长度。
+
+当前 `kt-demo` 的低地址 target 使用 `KB_LOAD_BASE=0x200000`、
+`KB_VMA_OFFSET=0`；高地址 smoke target 使用
+`KB_VMA_OFFSET=0xffff800000000000` 和 `-mcmodel=large`。两者都通过同一个
+`kb_boot.ld` 和同一份单头。
 
 ## 3. Boot info ABI v1
 
 payload 通过 `kb_payload_entry()` 收到一个指向 `struct kb_boot_info` 的指针。
 该对象位于 kb 的静态存储中，在 payload 运行期间保持有效。
+
+地址语义：`struct kb_boot_info` 本身及其所有指针字段都指向 handoff 后 payload
+地址空间中的 VMA。`memory_regions` 数组中的 `base`/`size` 是物理内存地址/
+长度，不是指针。高地址模式下，kb 会在构造 boot info 时把 Multiboot 的
+cmdline、bootloader name 和 firmware_data 物理指针转换为对应的 VMA 别名。
 
 ```c
 struct kb_boot_info {
@@ -151,17 +189,19 @@ struct kb_boot_info {
 - `fdt` / `fdt_size`：AArch64/RISC-V 的原始 FDT 指针；x86_64 当前为 NULL。
 - `acpi_rsdp`：预留给 ACPI；x86_64 原型当前不扫描 ACPI，为 NULL。
 - `firmware_data` / `firmware_data_size`：交给平台的原始 firmware 快照指针。
-  x86_64 目前是 Multiboot info 本身的指针，payload 可以读取 kb 未消费的字段。
+  x86_64 目前是 Multiboot info 本身的 VMA 别名，payload 可以读取 kb 未消费的
+  字段；其中的内部指针仍是 bootloader 使用的物理地址。
 - `arch_state`：架构私有状态。x86_64 指向 `struct kb_x86_64_boot_state`，
-  其中包含初始 GDT、PML4 和引导栈信息。
+  其中包含初始 GDT、PML4 和引导栈信息；这些指针在高地址模式下是 VMA，不能
+  直接写入 CR3/GDTR。
 
 ### 3.2 生命周期和所有权
 
 - `kb_boot_info` 自身和 memory map 数组由 kb 保存，在 payload 的地址空间建立
   之后仍可访问（前提是 payload 没有覆盖 kb 所在的内核映像）。
-- `platform_name` 是静态字符串；`cmdline`、`bootloader_name` 当前直接指向
-  bootloader 提供的内存。它们只在 payload 重用那段物理内存之前有效。需要
-  长期保存的 payload 必须先复制。
+- `platform_name` 是静态字符串；`cmdline`、`bootloader_name` 当前指向
+  bootloader 提供的内存对应的 VMA 别名。它们只在 payload 重用那段物理内存
+  之前有效。需要长期保存的 payload 必须先复制。
 - `firmware_data` 同样是 raw view；`fdt`/`acpi_rsdp` 也按同样原则处理。
 - `arch_state` 是借用指针，生命周期跟随对应的 kb 静态对象或初始架构资源。
 - x86_64 初始 GDT、PML4 和 bootstrap stack 目前通过
@@ -204,39 +244,56 @@ provider。
 QEMU Multiboot1 loader
   │ EAX=0x2BADB002, EBX=multiboot info physical address
   ▼
-entry.S: _start (32-bit, .text.boot)
+entry.S: _start (32-bit, 物理地址执行，链接在 VMA)
   │ 保存 magic/info；加载最小 GDT 和 bootstrap stack
   │ 可选 K 心跳
-  │ 打开 PAE；CR3=kb_x86_64_boot_pml4；打开 EFER.LME；CR0.PG
+  │ 建立 low identity + 可选 high direct-map 页表
+  │ 打开 PAE；CR3=物理 pml4；打开 EFER.LME；CR0.PG
   ▼
-boot64_entry (long mode)
-  │ 装入 64-bit GDT；清零 BSS；可选 L 心跳
+boot64_phys (64-bit，仍在物理地址)
+  │ 跳到链接 VMA 的 boot64_high
+  ▼
+boot64_high (高 VMA 或 identity)
+  │ 加载高地址 GDT/栈；清零 BSS；可选 L 心跳
   ▼
 kb_x86_64_bootstrap(magic, info_phys)
   │ 校验 Multiboot magic；解析 memory map/cmdline/loader name
-  │ 构造 struct kb_boot_info
+  │ 构造 struct kb_boot_info（指针转为 VMA）
   │ 可选 C 侧早期调试摘要
   ▼
 kb_payload_entry(&kb_boot_info)
 ```
 
-`entry.S` 的 Multiboot header 在 `.text.boot` 开头，并提供 `_skernel`、
-`_edata`、`_ebss` 等地址字段，因此链接器必须把 `.text.boot` 和 `.data.boot`
-放在 QEMU 可加载的物理地址处。当前 kt-demo 链接在 0x200000 并使用恒等映射；
-`kb` 的独立仓库目前只做编译检查，完整链接由消费方提供。
+`entry.S` 的 Multiboot header 在 `.text.boot` 开头，并通过
+`kb_boot.ld` 的 `__kb_pa_*` 物理别名填写物理地址字段。因此链接器必须把
+`.kb.boot.text`/`.kb.boot.data` 放在物理加载起点；在 identity 模式下物理
+基址就是 `_skernel`，在高地址模式下 `_skernel` 是 VMA，物理基址由
+`KB_LOAD_BASE` 和 fragment 断言决定。`kb_boot.ld` 还断言 Multiboot header
+位于 `_skernel`、boot data 与 VMA 保持同一偏移，以及初始映射范围。
+
+当前 `kt-demo` 的低地址 target 链接在 0x200000 并使用恒等映射；高地址 smoke
+target 链接在 `0xffff800000200000`。`kb` 的独立仓库只做模块编译和生成检查，
+完整链接/启动验证由消费方提供。
 
 ### 4.2 初始地址空间
 
-- 2 MiB 大页把 0..1 GiB 建成恒等映射，默认 WB；
+- 2 MiB 大页把物理 0..1 GiB 建成低地址恒等映射，默认 WB；
+- 当 `KB_VMA_OFFSET != 0` 时，再建立
+  `[KB_VMA_OFFSET, KB_VMA_OFFSET + 1 GiB)` 的高地址直接映射，仍然映射物理
+  0..1 GiB；offset 必须 2 MiB 对齐，1 GiB 窗口不能跨越 512 GiB 的 PML4
+  边界，窗口跨一个 1 GiB 虚拟段时会使用第二张 PD；
 - PDPT[3] 中映射 FEC00000（IOAPIC）和 FEE00000（LAPIC）所在窗口，使用
-  uncached 属性；
-- 当前 QEMU 目标使用 256 MiB，因此 1 GiB 上限足够；超过 1 GiB 的 RAM 不在
-  初始映射内；
+  uncached 属性；这个特殊映射位于低地址身份映射，内核可直接用物理 MMIO
+  地址访问；
+- 当前 QEMU 目标使用 256 MiB，因此初始映射足以容纳镜像和 BSS；镜像物理
+  结束位置和 BSS 结束位置必须仍在物理 1 GiB 内；
 - LAPIC 基址固定为 `0xFEE00000`，只支持 xAPIC MMIO，x2APIC 尚未实现。
 
-payload 在进入自己的内存管理阶段后可以替换 PML4/页表；在此之前，kb 的
-映射是内核启动的共用基础。x86_64 初始 GDT 共 8 项，包含内核/user 段和
-一个 16 字节 TSS 描述符占用的两个槽位；TSS 的具体内容由 payload 填写。
+高地址模式下，页表在分页前由 32 位代码建立，再切换到高 VMA；C 代码开始
+执行时高低两个视图都已可用。payload 在进入自己的内存管理阶段后可以替换
+PML4/页表；在此之前，kb 的映射是内核启动的共用基础。x86_64 初始 GDT 共
+8 项，包含内核/user 段和一个 16 字节 TSS 描述符占用的两个槽位；TSS 的具体
+内容由 payload 填写。
 
 ### 4.3 Boot info 构造
 
@@ -292,10 +349,12 @@ x86_64 内部流程：
    trampoline 最大 0xF00 字节，保留 `0x7F00` 起的 mailbox/临时栈区域；
 3. 把 AP 栈顶、逻辑 CPU 编号、C 入口和参数写入低地址 mailbox；
 4. 通过本地 APIC 发送 INIT，等待 10 ms，再发送两次 SIPI；
-5. AP 从实模式 SIPI 向量进入 trampoline，建立自己的临时 GDT、进入长模式、
-   装入 kb 的初始 PML4/GDT，切换到 mailbox 中的栈，最终进入
-   `kb_x86_64_ap_boot()` 并调用 `entry(cpu_id, arg)`；
-6. 调用者仍需等待 AP 自己报告 online，然后才能继续。
+5. AP 从实模式 SIPI 向量进入 trampoline，建立自己的临时 GDT、进入长模式；
+   AP 在物理地址下用 `__kb_pa_boot_pml4` 装入 kb 初始 PML4，随后切到高 VMA
+   的 GDT/栈和 `kb_x86_64_ap_boot()`，并调用 `entry(cpu_id, arg)`；
+6. 调用者仍需等待 AP 自己报告 online，然后才能继续。高地址模式下，
+   mailbox 中的 `stack_top`/`entry` 是 VMA，调用者必须保证它们在 kb 初始
+   高地址直接映射内（或者后续提供自己的 page-table root）。
 
 当前实现的约束：
 
@@ -319,7 +378,13 @@ x86_64 内部流程：
 ### 4.7 x86_64 已知限制
 
 - 平台 profile 硬编码 `qemu-q35`，CPU 数量和 APIC ID 是静态的；
-- 不支持 x2APIC、不解析 ACPI/MADT、不支持超过 1 GiB RAM 的初始映射；
+- 不支持 x2APIC、不解析 ACPI/MADT；初始映射固定覆盖物理 0..1 GiB，镜像和
+  BSS 必须落在其中；
+- 高地址模式要求 `KB_VMA_OFFSET` 为 2 MiB 对齐的直接映射偏移，且 1 GiB
+  映射窗口不能跨越 512 GiB 的 PML4 边界；payload 必须使用匹配 VMA 的 code
+  model；
+- 高地址模式是固定链接 VMA/PA 的模型，不支持 KASLR；boot stub 不是可任意
+  物理重定位的 PIE；
 - AP bring-up 依赖 BSP 的 APIC 已由内核初始化；
 - 不提供完整的 GDT/TSS/页表所有权模型，初始资源仍通过架构头导出；
 - 只验证 QEMU q35 + KVM/TCG，不验证真实 x86_64 板卡。
@@ -394,6 +459,9 @@ AArch64/RISC-V 使用 “FDT 透传 + 目标 profile/按需小解析” 的过�
 | `kb_debug_putc/puts/hex64()` | 早期调试输出；`KB_CONFIG_DEBUG=0` 时为空操作 |
 | `KB_CONFIG_DEBUG` | 编译期调试开关；当前 target 的示例是 1 |
 | `KB_CONFIG_CPU_COUNT` | x86_64 当前 CPU profile 数量 |
+| `KB_LOAD_BASE` | payload 链接器/目标配置提供的物理加载基址 |
+| `KB_VMA_OFFSET` | payload 链接器/目标配置提供的 VA - PA 偏移 |
+| `kb_boot.ld` | x86_64 boot linker fragment；定义物理别名和地址约束断言 |
 
 通用 API 名称跨架构保持不变；平台差异放入 `arch_state`、`features`、
 `virt_mode` 和对应架构实现中。
@@ -406,7 +474,10 @@ AArch64/RISC-V 使用 “FDT 透传 + 目标 profile/按需小解析” 的过�
 - x86_64 Multiboot1 路径、C handoff、boot info 字段和版本/size 校验；
 - x86_64 AP INIT/SIPI 启动；4/8 CPU 的 scheduler/用户态回归通过；
 - `KB_CONFIG_DEBUG=1/0` 编译期切换；
-- `kb_system_reset()` 和 `kb_system_poweroff()` 在 QEMU 下的手动验证。
+- `kb_system_reset()` 和 `kb_system_poweroff()` 在 QEMU 下的手动验证；
+- 高地址 smoke target 以 `KB_VMA_OFFSET=0xffff800000000000` 启动，验证 C
+  入口、boot info 指针、BSS/页表切换和 AP 进入高地址代码；另以非 1 GiB
+  对齐的 2 MiB offset 手动验证双 PD 映射路径。
 
 验证环境是本机 QEMU 和 kt-demo 的测试 harness；`kboot-lab` 没有独立的启动
 payload/test runner。仓库的 Makefile 编译模块，并生成/编译单头。

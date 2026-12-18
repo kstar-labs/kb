@@ -44,6 +44,7 @@ KB_ASM_OBJS := $(patsubst %.S,$(BUILD_DIR)/obj/%.S.o,$(KB_ASM))
 DEPS := $(KB_OBJS:.o=.d) $(KB_ASM_OBJS:.o=.d)
 
 SINGLE_HEADER := $(BUILD_DIR)/single-header/kb.h
+SINGLE_LINKER_FRAGMENT := $(BUILD_DIR)/single-header/kb_boot.ld
 
 # 配置变化时自动重建；.DEFAULT_GOAL 在顶部显式指定，避免让此规则成为默认目标。
 CONFIG_STAMP := $(BUILD_DIR)/config.stamp
@@ -71,6 +72,7 @@ all: check
 single-header:
 	@mkdir -p $(dir $(SINGLE_HEADER))
 	$(PYTHON) tools/amalgamate.py --output $(SINGLE_HEADER)
+	@cp linker/kb_boot.ld $(SINGLE_LINKER_FRAGMENT)
 
 check: check-modules check-single-header
 

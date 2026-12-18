@@ -72,7 +72,7 @@ kb_ap_pm32:
     orl $KB_CR4_PAE, %eax
     movl %eax, %cr4
 
-    movl $kb_x86_64_boot_pml4, %eax
+    movl $__kb_pa_boot_pml4, %eax
     movl %eax, %cr3
 
     movl $KB_EFER_MSR, %ecx

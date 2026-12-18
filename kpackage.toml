@@ -1,6 +1,6 @@
 [package]
 name = "kb"
-version = "0.1.0"
+version = "0.2.0"
 license = "MIT"
 contract = "kb-1"
 repository = "https://github.com/pengzechen/kboot-lab"
@@ -8,7 +8,7 @@ include = ["include"]
 
 [generate]
 argv = ["make", "single-header"]
-version = "0.1.0"
+version = "0.2.0"
 
 [support]
 arch = ["x86_64"]
@@ -18,6 +18,10 @@ boot = ["multiboot1"]
 [[artifact]]
 from = "build/single-header/kb.h"
 to = "include/kb.h"
+
+[[artifact]]
+from = "build/single-header/kb_boot.ld"
+to = "linker/kb_boot.ld"
 
 [[dependency]]
 name = "ktypes"

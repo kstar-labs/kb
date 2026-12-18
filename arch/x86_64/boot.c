@@ -17,6 +17,14 @@ static struct kb_memory_region g_memory_regions[KB_CONFIG_MAX_MEMORY_REGIONS];
 static struct kb_cpu_info g_cpus[KB_CONFIG_CPU_COUNT];
 static struct kb_x86_64_boot_state g_x86_64_boot_state;
 
+/* 由 kb_boot.ld 提供；恒等链接时值为 0，高地址链接时为 VA - PA。 */
+extern char __kb_vma_offset[];
+
+static uintptr_t phys_to_virt(uintptr_t address)
+{
+    return address + (uintptr_t)__kb_vma_offset;
+}
+
 static NORETURN void boot_fail(const char *message)
 {
 #if KB_CONFIG_DEBUG
@@ -135,10 +143,10 @@ static void init_boot_info(const struct kb_multiboot_info *mb)
 
     if ((mb->flags & KB_MULTIBOOT_INFO_BOOT_LOADER_NAME) != 0U &&
         mb->boot_loader_name != 0U)
-        loader = (const char *)(uintptr_t)mb->boot_loader_name;
+        loader = (const char *)phys_to_virt((uintptr_t)mb->boot_loader_name);
     if ((mb->flags & KB_MULTIBOOT_INFO_CMDLINE) != 0U &&
         mb->cmdline != 0U)
-        cmdline = (const char *)(uintptr_t)mb->cmdline;
+        cmdline = (const char *)phys_to_virt((uintptr_t)mb->cmdline);
 
     g_boot_info.platform_name = "qemu-q35";
     g_boot_info.bootloader_name = loader;
@@ -156,7 +164,7 @@ static void init_boot_info(const struct kb_multiboot_info *mb)
     g_boot_info.fdt = NULL;
     g_boot_info.fdt_size = 0U;
     g_boot_info.acpi_rsdp = NULL;
-    g_boot_info.firmware_data = mb;
+    g_boot_info.firmware_data = (const void *)phys_to_virt((uintptr_t)mb);
     g_boot_info.firmware_data_size = sizeof(*mb);
     g_boot_info.arch_state = &g_x86_64_boot_state;
 }

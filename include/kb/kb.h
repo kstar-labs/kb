@@ -53,6 +53,12 @@ struct kb_cpu_info {
     uint64_t hardware_id; /* x86 APIC ID / AArch64 MPIDR / RISC-V hartid */
 };
 
+/*
+ * 指针语义：所有指针字段都指向 handoff 后 payload 地址空间中的虚拟地址。
+ * memory_regions 数组里的 base/size 仍表示物理内存地址/长度。
+ * 高地址链接（VA != PA）时，kb 会把 Multiboot 提供的物理指针转换成
+ * 对应的高地址别名；payload 可以直接按自己的虚拟地址空间访问它们。
+ */
 struct kb_boot_info {
     uint32_t magic;
     uint16_t version;
