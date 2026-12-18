@@ -53,6 +53,8 @@ $(CONFIG_STAMP): FORCE
 	@printf '%s\n' '$(CC)' '$(CFLAGS)' > $@.tmp
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
+$(KB_OBJS) $(KB_ASM_OBJS): $(KB_PUBLIC_HEADERS) $(KB_INTERNAL_HEADERS)
+
 $(BUILD_DIR)/obj/%.c.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
 	$(CC) $(CFLAGS) -c $< -o $@
