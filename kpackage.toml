@@ -6,13 +6,17 @@ contract = "kb-1"
 repository = "https://github.com/pengzechen/kboot-lab"
 include = ["include"]
 
+[generate]
+argv = ["make", "single-header"]
+version = "0.1.0"
+
 [support]
 arch = ["x86_64"]
 platform = ["qemu-q35"]
 boot = ["multiboot1"]
 
 [[artifact]]
-from = "include/kb.h"
+from = "build/single-header/kb.h"
 to = "include/kb.h"
 
 [[dependency]]

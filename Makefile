@@ -1,8 +1,9 @@
-# kboot-lab：单头 kb 的 freestanding 编译检查。
+# kboot-lab：模块化源码检查 + 发布用单头生成。
 # 完整启动链接/运行由消费方（当前为 kt-demo）验证。
 .DEFAULT_GOAL := check
 
 CC ?= gcc
+PYTHON ?= python3
 BUILD_DIR ?= build
 KTYPES_INCLUDE ?= ../ktypes/include
 KB_CONFIG_DEBUG ?= 0
@@ -20,7 +21,31 @@ CFLAGS += -DKB_CONFIG_DEBUG=$(KB_CONFIG_DEBUG)
 CFLAGS += -DKB_CONFIG_CPU_COUNT=$(KB_CONFIG_CPU_COUNT)
 CFLAGS += -MMD -MP
 
-KB_OBJ := $(BUILD_DIR)/obj/kb.o
+KB_PUBLIC_HEADERS := \
+	include/kb/config.h \
+	include/kb/kb.h \
+	include/kb/debug.h \
+	include/kb/x86_64.h
+KB_INTERNAL_HEADERS := \
+	arch/x86_64/io.h \
+	arch/x86_64/multiboot.h \
+	arch/x86_64/internal.h
+KB_C := \
+	arch/x86_64/debug.c \
+	arch/x86_64/boot.c \
+	arch/x86_64/ap.c \
+	arch/x86_64/power.c
+KB_ASM := \
+	arch/x86_64/entry.S \
+	arch/x86_64/ap_trampoline.S
+
+KB_OBJS := $(patsubst %.c,$(BUILD_DIR)/obj/%.c.o,$(KB_C))
+KB_ASM_OBJS := $(patsubst %.S,$(BUILD_DIR)/obj/%.S.o,$(KB_ASM))
+DEPS := $(KB_OBJS:.o=.d) $(KB_ASM_OBJS:.o=.d)
+
+SINGLE_HEADER := $(BUILD_DIR)/single-header/kb.h
+
+# 配置变化时自动重建；.DEFAULT_GOAL 在顶部显式指定，避免让此规则成为默认目标。
 CONFIG_STAMP := $(BUILD_DIR)/config.stamp
 
 $(CONFIG_STAMP): FORCE
@@ -28,15 +53,34 @@ $(CONFIG_STAMP): FORCE
 	@printf '%s\n' '$(CC)' '$(CFLAGS)' > $@.tmp
 	@if cmp -s $@.tmp $@; then rm -f $@.tmp; else mv $@.tmp $@; fi
 
-$(KB_OBJ): include/kb.h $(CONFIG_STAMP)
+$(BUILD_DIR)/obj/%.c.o: %.c $(CONFIG_STAMP)
 	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -DKB_IMPLEMENTATION -x c -c include/kb.h -o $@
+	$(CC) $(CFLAGS) -c $< -o $@
 
-.PHONY: all check clean FORCE
+$(BUILD_DIR)/obj/%.S.o: %.S $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(SINGLE_HEADER): $(KB_PUBLIC_HEADERS) $(KB_INTERNAL_HEADERS) $(KB_C) $(KB_ASM) tools/amalgamate.py kpackage.toml Makefile
+	@mkdir -p $(dir $@)
+	$(PYTHON) tools/amalgamate.py --output $@
+
+$(BUILD_DIR)/obj/kb_single_header.o: $(SINGLE_HEADER) $(CONFIG_STAMP)
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -DKB_IMPLEMENTATION -x c -c $(SINGLE_HEADER) -o $@
+
+.PHONY: all single-header check check-modules check-single-header clean FORCE
 
 all: check
 
-check: $(KB_OBJ)
+single-header: $(SINGLE_HEADER)
+
+check: check-modules check-single-header
+
+check-modules: $(KB_OBJS) $(KB_ASM_OBJS)
+	@echo "kb x86_64 modular compile check: OK"
+
+check-single-header: $(BUILD_DIR)/obj/kb_single_header.o
 	@echo "kb x86_64 single-header compile check: OK"
 
 FORCE:
@@ -44,4 +88,4 @@ FORCE:
 clean:
 	rm -rf $(BUILD_DIR)
 
--include $(BUILD_DIR)/obj/kb.d
+-include $(DEPS)

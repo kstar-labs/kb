@@ -10,10 +10,11 @@ U-Boot/OpenSBI。当前阶段只实现 QEMU x86_64；QEMU AArch64 和 RISC-V 64 
 
 ## 当前状态
 
-- **打包形态**：单头 `include/kb.h`。它同时包含公共 API、C 实现和 x86_64
-  启动内联汇编，是 kpm 包 `kb` 的唯一 artifact；不再发布或编译独立的 `.S`。
+- **源码形态**：`include/kb/` 和 `arch/x86_64/` 是正常的多文件库结构；
+  `make single-header` 通过 `tools/amalgamate.py` 生成发布用单头
+  `build/single-header/kb.h`，kpm artifact 只有 `include/kb.h` 一个文件。
 - **QEMU q35 x86_64 / Multiboot1**：已实现。原型先在 `kt-demo` 中开发并运行，
-  在 1/4/8 CPU 下通过启动回归；现在 `kt-demo` 通过 kpm 直接消费本仓库。
+  在 1/4/8 CPU 下通过启动回归；现在 `kt-demo` 通过 kpm 消费本仓库。
 - **早期调试**：编译期开关 `KB_CONFIG_DEBUG`，x86_64 直接在 COM1 输出原始
   心跳和 boot info 摘要。
 - **多核**：`kb_cpu_start()` 通过 xAPIC INIT/SIPI 启动 AP。
@@ -24,59 +25,56 @@ U-Boot/OpenSBI。当前阶段只实现 QEMU x86_64；QEMU AArch64 和 RISC-V 64 
 - **QEMU AArch64 / RISC-V 64**：尚未实现。
 - **AArch64 VHE**：可选设计目标，尚未实现。
 
-完整设计、边界、boot info ABI、平台限制和下一步见
+本仓库是正常模块化源码；单头只在发布时生成，不是源文件。kpm 的
+`[generate]` 阶段运行 `make single-header`，产物映射为 vendor 里的
+`kb/include/kb.h`。完整设计、边界、boot info ABI、平台限制和下一步见
 [docs/architecture.md](docs/architecture.md)。
 
 ## 目录
 
 ```text
-include/kb.h         # 公共 API + C 实现 + x86_64 启动内联汇编
-kpackage.toml        # kpm 包：一个 artifact include/kb.h，依赖 ktypes
+include/kb/         公共头：API、boot info、debug 接口、x86_64 资源声明
+arch/x86_64/        entry.S/AP trampoline、boot/ap/debug/power C 实现、内部头
+tools/amalgamate.py 把模块化源码生成单头发布文件
 docs/architecture.md
-Makefile             # 单头 freestanding 编译检查
-README.md
+kpackage.toml       kpm 包：generator + artifact；依赖 ktypes
+Makefile            模块编译检查 + single-header 生成/检查
 ```
 
-唯一外部依赖是 `ktypes`。构建系统在 include 路径中提供 `ktypes.h`，并按目标
-传入 `KB_CONFIG_*` 编译宏。
+唯一外部依赖是 `ktypes`。
 
 ## 编译检查
 
-本仓库目前不是独立的可启动 image：它需要 payload 的链接脚本一起链接。单头
-可以通过下面的命令做 freestanding 编译检查：
+本仓库目前还不是独立的可启动 image：它需要 payload 和链接脚本一起链接。
+源码可以分别按模块编译；发布单头由 generator 生成：
 
 ```sh
 # 并排仓库布局：../ktypes/include
-make check
+make check                    # 模块编译 + 生成单头并编译检查
+make single-header            # 只生成 build/single-header/kb.h
 
 # 显式指定 ktypes 和编译期配置
 make check KB_CONFIG_DEBUG=1 KB_CONFIG_CPU_COUNT=4 \
   KTYPES_INCLUDE=/path/to/ktypes/include
 ```
 
-`make clean` 清除 `build/`；`make check` 把 `include/kb.h` 作为 C 源文件并定义
-`KB_IMPLEMENTATION` 编译。完整启动验证在 `kt-demo` 中进行。`kt-demo` 的 target
+`make clean` 清除 `build/`。`make check` 先编译 `include/kb/` + `arch/x86_64/`
+各模块，再生成并编译单头。完整启动验证在 kt-demo 中进行。`kt-demo` 的 target
 descriptor 提供 `KB_CONFIG_CPU_COUNT`（来自 `SMP`）和 `KB_CONFIG_DEBUG`，并在
 Makefile 中把这些配置追加为编译宏。
 
 ## 接入约定
 
-1. 通过 kpm 使用包 `kb`（当前 `[support]` 为 `x86_64/qemu-q35/multiboot1`），
-   或把 `include/kb.h` 放入 include 路径。
-2. 恰好一个 C 翻译单元定义 `KB_IMPLEMENTATION` 后 include：
+对最终消费者来说，kpm 包 `kb` 只有一个生成 artifact `include/kb.h`。消费者需要：
 
-   ```c
-   #define KB_IMPLEMENTATION
-   #include "kb.h"
-   ```
-
-   它会生成本头中的 C 实现和 x86_64 启动内联汇编段。
-3. 其它内核代码只 include `"kb.h"`，取得公共 API 和类型。
-4. payload 的 linker script 仍需把 boot 入口放在映像开头，并定义 Multiboot
-   头使用的 `_skernel`、`_edata`、`_ebss` 以及 BSS 边界符号；kb 不再发布
-   linker 文件。当前 x86_64 需要的段名是 `.text.boot`、`.data.boot` 和
-   `.text.ap_tramp`。
-5. 定义 `void kb_payload_entry(const struct kb_boot_info *info)`。
+1. 通过 kpm 使用包（当前 support 为 `x86_64/qemu-q35/multiboot1`），或使用
+   `make single-header` 生成的单头；
+2. 在恰好一个 C 翻译单元定义 `KB_IMPLEMENTATION` 并 include `kb.h`，其它翻译
+   单元只 include `kb.h`；
+3. 提供 ELF 入口 `_start` 对应的链接布局，尤其是 `.text.boot`、`.data.boot`
+   和 `_skernel`/`_edata`/`_ebss`（x86_64 Multiboot 目标）；
+4. 定义 `void kb_payload_entry(const struct kb_boot_info *info)`；
+5. 提供 `ktypes.h` 的 include 路径，并按目标传入 `KB_CONFIG_*`。
 
 x86_64 当前额外导出初始 GDT、PML4 和 bootstrap stack：
 
