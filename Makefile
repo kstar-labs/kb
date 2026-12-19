@@ -10,6 +10,7 @@ RISCV64_CC ?= $(shell command -v riscv64-linux-gnu-gcc 2>/dev/null || command -v
 RISCV64_OBJCOPY ?= $(shell command -v riscv64-linux-gnu-objcopy 2>/dev/null || command -v riscv64-linux-musl-objcopy 2>/dev/null || echo riscv64-linux-gnu-objcopy)
 QEMU ?= qemu-system-aarch64
 QEMU_RISCV64 ?= qemu-system-riscv64
+QEMU_X86_64 ?= qemu-system-x86_64
 PYTHON ?= python3
 BUILD_DIR ?= build
 KTYPES_INCLUDE ?= ../ktypes/include
@@ -179,7 +180,7 @@ $(BUILD_DIR)/obj/platform/qemu-virt-riscv64/%.c.o: platform/qemu-virt-riscv64/%.
 .PHONY: all single-header check check-modules check-single-header \
 	check-modules-x86_64 check-modules-aarch64 check-modules-riscv64 \
 	check-single-header-x86_64 check-single-header-aarch64 check-single-header-riscv64 \
-	smoke-aarch64 smoke-riscv64 clean FORCE
+	smoke-x86_64 smoke-aarch64 smoke-riscv64 clean FORCE
 
 all: check
 
@@ -243,7 +244,12 @@ check-single-header: $(SINGLE_HEADER_CHECKS)
 
 check: check-modules check-single-header
 
-# 可选的 QEMU AArch64 端到端 smoke 测试（需要 qemu-system-aarch64）。
+# 可选的 QEMU smoke 测试（需要对应 qemu-system-*）。
+smoke-x86_64: single-header
+	@X86_64_CC="$(CC)" BUILD_DIR="$(BUILD_DIR)" \
+		KTYPES_INCLUDE="$(KTYPES_INCLUDE)" QEMU_X86_64="$(QEMU_X86_64)" \
+		sh tests/x86_64-smoke/run.sh
+
 smoke-aarch64: single-header
 	@AARCH64_CC="$(AARCH64_CC)" BUILD_DIR="$(BUILD_DIR)" \
 		KTYPES_INCLUDE="$(KTYPES_INCLUDE)" QEMU="$(QEMU)" \

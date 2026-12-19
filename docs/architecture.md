@@ -8,7 +8,8 @@ payload 不必在每一个内核里重新实现 Multiboot/FDT 入口、早期串
 本文描述当前已实现的 x86_64、AArch64 和 RISC-V 64 原型。当前已在 QEMU q35
 x86_64、QEMU virt AArch64 和 QEMU virt RISC-V 64 上验证。AArch64 的调研和
 实现细节见 [docs/aarch64.md](aarch64.md)，RISC-V 64 的设计与实现记录见
-[docs/riscv64.md](riscv64.md)。
+[docs/riscv64.md](riscv64.md)，x86_64 的实现说明与测试见
+[docs/x86_64.md](x86_64.md)。
 
 ## 1. 范围
 
@@ -109,6 +110,7 @@ kboot-lab/
 ├── linker/kb_boot.ld # x86_64 boot linker fragment 源文件
 ├── linker/kb_boot_aarch64.ld # AArch64 boot linker fragment 源文件
 ├── linker/kb_boot_riscv64.ld # RISC-V 64 boot linker fragment 源文件
+├── tests/x86_64-smoke   # QEMU x86_64 端到端 smoke payload/矩阵
 ├── tests/aarch64-smoke  # QEMU AArch64 端到端 smoke payload/矩阵
 ├── tests/riscv64-smoke  # QEMU RISC-V 64 端到端 smoke payload/矩阵
 ├── kpackage.toml     # kpm 包：generator + 三个 artifact
@@ -576,7 +578,9 @@ x86_64 继续使用 Multiboot memory map；AArch64/RISC-V 使用静态 platform 
   2 MiB VMA offset、PSCI CPU_ON SMP 均通过；EL3 检测路径在代码中明确报错并
   停机（本机 QEMU 的 `secure=on` 测试未能实际把 guest 置于 EL3）；
 - RISC-V 64 `make smoke-riscv64`：raw binary + OpenSBI，low/high VMA、非 1 GiB
-  对齐的 high VMA offset、SBI HSM SMP、SBI SRST 关机均通过。
+  对齐的 high VMA offset、SBI HSM SMP、SBI SRST 关机均通过；
+- x86_64 `make smoke-x86_64`：Multiboot ELF，low/high VMA、非 1 GiB 对齐的
+  high VMA offset、xAPIC INIT/SIPI AP 启动均通过。
 
 验证环境是本机 QEMU 和 kt-demo 的测试 harness；`kboot-lab` 没有独立的启动
 payload/test runner。仓库的 Makefile 编译模块，并生成/编译单头。
