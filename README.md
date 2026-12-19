@@ -5,101 +5,112 @@ loader 之后、payload 内核之前，负责最早期入口、统一 boot info�
 的串口调试、CPU bring-up 和系统复位/关机。
 
 `kb` **不是 bootloader**：它不加载镜像，不实现存储、网络或文件系统，也不替代
-U-Boot/OpenSBI。当前阶段只实现 QEMU x86_64；QEMU AArch64 和 RISC-V 64 是后续
-目标，真实板卡和 VHE 暂未实现或验证。
+U-Boot/OpenSBI。当前实现 QEMU x86_64 和 QEMU AArch64 `virt`；RISC-V 64 是后续
+目标。
 
 ## 当前状态
 
-- **源码形态**：`include/kb/` 和 `arch/x86_64/` 是正常的多文件库结构；
-  `make single-header` 通过 `tools/amalgamate.py` 生成发布用单头
-  `build/single-header/kb.h`，并复制 `linker/kb_boot.ld` 作为链接器片段。
-  kpm 最终发布 `include/kb.h` 和 `linker/kb_boot.ld` 两个 artifact。
-- **地址模型**：x86_64 支持物理加载地址 `KB_LOAD_BASE` 与虚拟偏移
+- **源码形态**：`include/kb/`、`arch/x86_64/` 和 `arch/aarch64/` 是正常的多文件
+  库结构；`make single-header` 通过 `tools/amalgamate.py` 生成发布用单头
+  `build/single-header/kb.h`。同一个单头同时包含 x86_64 和 AArch64 后端，由
+  编译器预定义宏（`__x86_64__` / `__aarch64__`）选择实现；并生成
+  `kb_boot.ld` 与 `kb_boot_aarch64.ld` 两个链接器片段。kpm 发布
+  `include/kb.h`、`linker/kb_boot.ld`、`linker/kb_boot_aarch64.ld` 三个 artifact。
+- **地址模型**：两个架构都支持物理加载地址 `KB_LOAD_BASE` 与虚拟偏移
   `KB_VMA_OFFSET` 分离。identity（offset=0）和 high-half 都支持；高地址模式
   下启动代码在分页前只使用 linker fragment 提供的 `__kb_pa_*` 物理别名，
-  分页后切换到链接 VMA。`kt-demo` 的低地址 target 和高地址 smoke target
-  分别覆盖两种模式。
+  分页后切换到链接 VMA。
 - **QEMU q35 x86_64 / Multiboot1**：已实现。原型先在 `kt-demo` 中开发并运行，
-  在 1/4/8 CPU 下通过启动回归；现在 `kt-demo` 通过 kpm 消费本仓库。
-- **早期调试**：编译期开关 `KB_CONFIG_DEBUG`，x86_64 直接在 COM1 输出原始
-  心跳和 boot info 摘要。
-- **多核**：`kb_cpu_start()` 通过 xAPIC INIT/SIPI 启动 AP。
-- **关机/复位**：`kb_system_poweroff()` / `kb_system_reset()`，当前使用
-  QEMU q35 端口。
-- **平台信息**：当前由 Multiboot memory map 和编译期 QEMU profile 组成；
-  FDT/ACPI 字段已预留，尚未实现解析。
-- **QEMU AArch64 / RISC-V 64**：尚未实现。
-- **AArch64 VHE**：可选设计目标，尚未实现。
+  在 1/4/8 CPU 下通过启动回归。
+- **QEMU virt AArch64 / raw ARM64 Image + FDT**：已实现。支持 EL1 启动、
+  EL2->EL1 下降（带 EL2 SMC PSCI proxy）、可选 VHE（`KB_CONFIG_AARCH64_VHE`）、
+  最小 FDT 解析、PSCI `CPU_ON`/`SYSTEM_OFF`/`SYSTEM_RESET`、PL011 早期调试，
+  以及 low/high VMA。
+- **早期调试**：编译期开关 `KB_CONFIG_DEBUG`。x86_64 写 COM1；AArch64 写 QEMU
+  virt PL011（基址可由 `KB_CONFIG_AARCH64_DEBUG_UART_BASE` 覆盖）。
+- **多核**：x86_64 通过 xAPIC INIT/SIPI；AArch64 通过 PSCI `CPU_ON`，AP 入口
+  会按自己的 `CurrentEL` 处理 EL1/EL2/VHE。
+- **关机/复位**：x86_64 使用 QEMU q35 端口；AArch64 使用 PSCI `SYSTEM_OFF` /
+  `SYSTEM_RESET`，没有 PSCI 时退化为 `wfe` 循环。
+- **平台信息**：x86_64 来自 Multiboot memory map + 编译期 QEMU profile；AArch64
+  从 FDT 解析 `/memory`、`/cpus`、`/chosen/bootargs`、`/psci`、根节点 `model`/`compatible`，并保留原始 FDT。
+- **尚未实现**：RISC-V 64、AArch64 EL3 启动、真实开发板、52-bit VA/16K/64K
+  granule、KASLR/运行期重定位、完整 DTS/ACPI 解析、GIC/定时器驱动（由 payload
+  负责）、stage-2/KVM。
 
 本仓库是正常模块化源码；单头和 linker fragment 在发布包装时生成，不把
-生成后的 `include/kb.h` 当作源文件。kpm 的 `[generate]` 阶段运行
-`make single-header`，产物映射为 vendor 里的
-`kb/include/kb.h` 和 `kb/linker/kb_boot.ld`。完整设计、地址模型、边界、
-boot info ABI、平台限制和下一步见
-[docs/architecture.md](docs/architecture.md)。
+生成后的 `include/kb.h` 当作源文件。详细设计、地址模型、边界和 boot info ABI
+见 [docs/architecture.md](docs/architecture.md) 与
+[docs/aarch64.md](docs/aarch64.md)。
 
 ## 目录
 
 ```text
-include/kb/         公共头：API、boot info、debug 接口、x86_64 资源声明
-arch/x86_64/        entry.S/AP trampoline、boot/ap/debug/power C 实现、内部头
-tools/amalgamate.py 把模块化源码生成单头发布文件
-linker/kb_boot.ld   x86_64 boot linker fragment 源文件
-docs/architecture.md
-kpackage.toml       kpm 包：generator + artifact；依赖 ktypes
-Makefile            模块编译检查 + single-header 生成/检查
+include/kb/            公共头：API、boot info、debug、x86_64/aarch64 架构头
+arch/x86_64/           Multiboot 入口、AP trampoline、boot/ap/debug/power 实现
+arch/aarch64/          入口/向量、FDT、MMU、PSCI、AP、debug、power 实现
+tools/amalgamate.py    把两个架构的模块化源码生成同一个单头
+linker/kb_boot.ld      x86_64 boot linker fragment 源文件
+linker/kb_boot_aarch64.ld AArch64 boot linker fragment 源文件
+docs/architecture.md   架构与 ABI
+docs/aarch64.md        AArch64/QEMU virt 调研与实现方案
+kpackage.toml          kpm 包：generator + artifact；依赖 ktypes
+Makefile               模块编译检查 + single-header 生成/检查
 ```
 
 唯一外部依赖是 `ktypes`。
 
 ## 编译检查
 
-本仓库目前还不是独立的可启动 image：它需要 payload 和链接脚本一起链接。
-源码可以分别按模块编译；发布文件由 generator 生成：
+本仓库不是独立的可启动 image：它需要 payload 和链接脚本一起链接。源码可以
+分别按模块编译；发布文件由 generator 生成：
 
 ```sh
 # 并排仓库布局：../ktypes/include
-make check                    # 模块编译 + 生成发布文件并编译单头
-make single-header            # 生成 build/single-header/{kb.h,kb_boot.ld}
+make check                    # 两个架构的模块编译 + 生成并编译双架构单头
+make check ARCH=x86_64        # 只检查 x86_64
+make check ARCH=aarch64       # 只检查 AArch64
+make single-header            # 生成 build/single-header/{kb.h,kb_boot.ld,kb_boot_aarch64.ld}
 
 # 显式指定 ktypes 和编译期配置
 make check KB_CONFIG_DEBUG=1 KB_CONFIG_CPU_COUNT=4 \
   KTYPES_INCLUDE=/path/to/ktypes/include
 ```
 
-`make clean` 清除 `build/`。`make check` 先编译 `include/kb/` + `arch/x86_64/`
-各模块，再生成并编译单头。完整启动验证在 kt-demo 中进行。`kt-demo` 的 target
-descriptor 提供 `KB_CONFIG_CPU_COUNT`（来自 `SMP`）和 `KB_CONFIG_DEBUG`，并在
-Makefile 中把这些配置追加为编译宏。
+`make clean` 清除 `build/`。AArch64 检查需要 `aarch64-linux-gnu-gcc`。
+`make smoke-aarch64` 会构建并运行下方的最小 QEMU AArch64 smoke payload（需要
+`qemu-system-aarch64`）。
 
 ## 接入约定
 
-对最终消费者来说，kpm 包 `kb` 发布两个 artifact：
-`include/kb.h` 和 `linker/kb_boot.ld`。消费者需要：
+对最终消费者来说，kpm 包 `kb` 发布三个 artifact：
+`include/kb.h`、`linker/kb_boot.ld`、`linker/kb_boot_aarch64.ld`。消费者需要：
 
-1. 通过 kpm 使用包（当前 support 为 `x86_64/qemu-q35/multiboot1`）；
-   kpm 会把 `.ld` artifact 所在目录放进一个自动生成的 link prelude，payload
-   的 link script 可以直接写 `INCLUDE "kb_boot.ld"`；
+1. 通过 kpm 使用包（support 为
+   `x86_64/qemu-q35/multiboot1` 或 `aarch64/qemu-virt/arm64-image`）；
+   kpm 会把 `.ld` artifact 所在目录放进自动生成的 link prelude，payload 的
+   link script 可以直接写 `INCLUDE "kb_boot.ld"` 或
+   `INCLUDE "kb_boot_aarch64.ld"`；
 2. 在恰好一个 C 翻译单元定义 `KB_IMPLEMENTATION` 并 include `kb.h`，其它翻译
-   单元只 include `kb.h`；
+   单元只 include `kb.h`；单头会根据目标编译器自动选择 x86_64 或 AArch64
+   实现；
 3. 通过 target config/链接器符号提供 `KB_LOAD_BASE` 和 `KB_VMA_OFFSET`；
-   payload link script 设置
-   `. = KB_LOAD_BASE + KB_VMA_OFFSET; _skernel = .;`，然后
-   `INCLUDE "kb_boot.ld"`，并定义 `_edata`、`_ebss`、`__bss_start`、
-   `__bss_end`。高地址构建时，payload 自己的输出段必须使用
-   `AT(ADDR(section) - KB_VMA_OFFSET)`；
 4. 定义 `void kb_payload_entry(const struct kb_boot_info *info)`；
 5. 提供 `ktypes.h` 的 include 路径，并按目标传入 `KB_CONFIG_*` 和匹配 VMA
-   的 x86_64 code model（identity 常用 `-mcmodel=small`，
-   `0xffff800000000000` 一类高地址常用 `-mcmodel=large`）；
-6. 若直接 `make` 而不经 kpm，payload 自己的构建需要生成等价的
-   `SEARCH_DIR` 或 `-T <prelude>` 前导脚本，让 ld 找到 `kb_boot.ld`。
+   的 code model（x86_64 identity 常用 `-mcmodel=small`，高地址常用
+   `-mcmodel=large`；AArch64 使用 `-fno-pic -fno-pie`，默认 small code model
+   即可，建议加 `-mgeneral-regs-only -mno-outline-atomics -ffixed-x18`）。
+
+### x86_64 / Multiboot1
+
+payload link script 设置 `. = KB_LOAD_BASE + KB_VMA_OFFSET; _skernel = .;`，然后
+`INCLUDE "kb_boot.ld"`，并定义 `_edata`、`_ebss`、`__bss_start`、
+`__bss_end`。高地址构建时，payload 自己的输出段必须使用
+`AT(ADDR(section) - KB_VMA_OFFSET)`。
 
 `kb_boot.ld` 提供物理别名和地址约束断言，例如 `__kb_pa_boot_pml4`、
 `__kb_vma_offset`、`__kb_high_pml4_index`。kb 的 Multiboot header 使用这些
-物理别名；`_skernel`、`_start`、`GDT/PML4/stack` 符号则是链接 VMA。高地址
-构建时不能把 `_skernel` 直接当作物理地址。
-
+物理别名；`_skernel`、`_start`、`GDT/PML4/stack` 符号则是链接 VMA。
 x86_64 当前额外导出初始 GDT、PML4 和 bootstrap stack：
 
 ```c
@@ -109,28 +120,82 @@ extern uint8_t kb_x86_64_boot_stack_bottom[];
 extern uint8_t kb_x86_64_boot_stack_top[];
 ```
 
-这些符号在 payload 的链接地址空间中解析；高地址构建时它们是 VMA，不能直接
-写入 CR3/GDTR。这些是过渡性的架构资源；payload 的 TSS 和用户页表可以使用
-它们，完整所有权模型在后续版本中收敛。
+### AArch64 / QEMU virt
 
-高地址模式下，`struct kb_boot_info` 本身及其指针字段都是 handoff 后的 VMA；
-`memory_regions` 数组里的 base/size 仍表示物理地址/长度。kb 会把 Multiboot
-的 cmdline、loader name 和 firmware data 指针转换成对应的高地址别名。
+payload link script 同样设置 `. = KB_LOAD_BASE + KB_VMA_OFFSET;
+_skernel = .;`，然后 `INCLUDE "kb_boot_aarch64.ld"`，并定义 `_edata`、`_ebss`、
+`__bss_start`、`__bss_end`。QEMU virt 常用：
+
+```text
+KB_LOAD_BASE  = 0x40080000
+KB_VMA_OFFSET = 0x0000000000000000            (low)
+KB_VMA_OFFSET = 0xffff000000000000            (high)
+```
+
+高地址构建时 payload 自己的输出段同样使用
+`AT(ADDR(section) - KB_VMA_OFFSET)`。镜像开头必须是 raw ARM64 Image header；
+`kb_boot_aarch64.ld` 放置 kb 的 header/入口/向量并校验 `KB_LOAD_BASE`、
+`KB_VMA_OFFSET`、BSS 和初始映射范围。kb 额外提供物理别名，例如
+`__kb_pa_entry`、`__kb_pa_bss_start`、`__kb_pa_boot_stack_top`、
+`__kb_pa_ttbr0_root`、`__kb_pa_ttbr1_root`、`__kb_pa_boot_info`、
+`__kb_pa_saved_dtb`。
+
+QEMU 应以 raw Image 启动：`qemu-system-aarch64 -kernel kernel.bin`。此时 `x0`
+是 DTB 物理地址；如果使用 ELF `-kernel`，`x0` 可能为 0，kb 会走无 FDT 的
+保守回退路径（CPU 数量为 1、无 memory map），不建议作为主路径。AArch64 boot
+info 中 `arch=KB_ARCH_AARCH64`、`boot_protocol=KB_BOOT_PROTOCOL_ARM64_IMAGE`、
+`fdt`/`firmware_data` 指向 DTB 的 VMA 别名；`arch_state` 指向
+`struct kb_aarch64_boot_state`（见 `include/kb/aarch64.h`）。
+
+AArch64 编译期配置（均可在包含 `kb.h` 前用 `-D` 覆盖）：
+
+```text
+KB_CONFIG_AARCH64_VHE              0: 默认不启用；1: EL2 且 VH=1 时启用 VHE
+KB_CONFIG_AARCH64_EL2_PSCI_PROXY   1: EL2->EL1 时安装 SMC PSCI proxy
+KB_CONFIG_AARCH64_DEBUG_UART_BASE  0x09000000
+KB_CONFIG_AARCH64_GICV3            0: 从 EL2 启动时是否设置 ICC_SRE_EL2.Enable
+KB_CONFIG_AARCH64_MAX_CPUS         默认沿用 KB_CONFIG_CPU_COUNT
+```
+
+AArch64 初始映射为 4 KiB granule / 48-bit VA：低地址 `0..1 GiB` Device、
+`1..2 GiB` Normal；高地址模式再把同样物理范围映射到
+`[KB_VMA_OFFSET, KB_VMA_OFFSET + 2 GiB)`。`KB_VMA_OFFSET` 只需 2 MiB 对齐，
+支持跨多个 L1/L2 窗口。PSCI conduit 优先来自 FDT `/psci/method`，缺失时
+EL2 进入默认 SMC、EL1 进入默认 HVC；无 PSCI 时 `kb_cpu_start()` 返回
+`KB_ERR_UNSUPPORTED`，关机/复位退化为 `wfe` 循环。EL3 启动会明确报错并停机。
+
+## QEMU AArch64 smoke 测试
+
+仓库内的 `tests/aarch64-smoke` 使用生成的单头和 linker fragment，构建一个
+最小 raw Image payload，打印 boot info/arch_state、启动 CPU1，然后通过 PSCI
+关机。覆盖 EL1、EL2->EL1 proxy、VHE、low/high VMA 和 SMP：
+
+```sh
+make smoke-aarch64
+```
+
+测试脚本会检查串口输出中的 `TEST: PASS` 和 QEMU 退出状态。
 
 ## 已知限制
 
 - x86_64 平台 profile 固定为 `qemu-q35`，CPU 数量来自编译期
   `KB_CONFIG_CPU_COUNT`，APIC ID 按连续编号假设；
-- 初始页表覆盖物理 0..1 GiB；高地址模式额外建立
+- x86_64 初始页表覆盖物理 0..1 GiB；高地址模式额外建立
   `[KB_VMA_OFFSET, KB_VMA_OFFSET + 1 GiB)` 的直接映射。`KB_VMA_OFFSET`
-  必须 2 MiB 对齐，且 1 GiB 映射窗口不能跨越 512 GiB 的 PML4 边界；镜像
-  和 BSS 必须落在物理 1 GiB 内；
-- 高地址模式是固定链接地址的模型，不支持 KASLR 或运行期重定位；payload
-  必须使用与链接 VMA 匹配的 code model；
-- xAPIC MMIO、BSP LAPIC 已初始化是 `kb_cpu_start()` 的前置条件；
-- 复位/关机只针对 QEMU q35；
-- 尚未实现 AArch64、RISC-V、VHE、ACPI 或 FDT 解析；
-- 仓库内没有独立启动测试 runner；完整 QEMU 验证通过 `kt-demo` 进行。
+  必须 2 MiB 对齐，且 1 GiB 映射窗口不能跨越 512 GiB 的 PML4 边界；
+- AArch64 仅支持 QEMU virt 的 4 KiB granule / 48-bit VA，初始映射为
+  Device `0..1 GiB` + Normal `1..2 GiB`；镜像和 BSS 必须落在该物理范围；
+  高地址模式要求 `KB_VMA_OFFSET` 是合法 TTBR1 48-bit 地址（2 MiB 对齐），
+  2 GiB 直接映射不能跨越 512 GiB 的 L0 边界；
+- 两个架构的高地址模式都是固定链接 VMA/PA 的模型，不支持 KASLR 或运行期
+  重定位；payload 必须使用与链接 VMA 匹配的 code model；
+- AArch64 只解析最小 FDT 字段，不处理 `/reserved-memory`、initrd、CPU
+  `status=disabled`、完整 DTS/ACPI；GIC/定时器驱动由 payload 负责；
+- AArch64 第一阶段只支持 EL1/EL2->EL1/EL2+VHE，不支持 EL3 启动；AP 启动
+  顺序与 x86_64 相同，一次只启动一个；
+- xAPIC MMIO、BSP LAPIC 已初始化是 x86_64 `kb_cpu_start()` 的前置条件；
+- 复位/关机在 x86_64 上只针对 QEMU q35；AArch64 依赖 PSCI；
+- 单头中的实现按目标编译器选择，不能在同一编译单元同时启用两个架构后端。
 
 ## 许可
 

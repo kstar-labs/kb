@@ -15,7 +15,8 @@ enum kb_arch {
 
 enum kb_boot_protocol {
     KB_BOOT_PROTOCOL_UNKNOWN = 0,
-    KB_BOOT_PROTOCOL_MULTIBOOT1 = 1
+    KB_BOOT_PROTOCOL_MULTIBOOT1 = 1,
+    KB_BOOT_PROTOCOL_ARM64_IMAGE = 2
 };
 
 enum kb_virt_mode {
@@ -56,7 +57,7 @@ struct kb_cpu_info {
 /*
  * 指针语义：所有指针字段都指向 handoff 后 payload 地址空间中的虚拟地址。
  * memory_regions 数组里的 base/size 仍表示物理内存地址/长度。
- * 高地址链接（VA != PA）时，kb 会把 Multiboot 提供的物理指针转换成
+ * 高地址链接（VA != PA）时，kb 会把 Multiboot/FDT 提供的物理指针转换成
  * 对应的高地址别名；payload 可以直接按自己的虚拟地址空间访问它们。
  */
 struct kb_boot_info {

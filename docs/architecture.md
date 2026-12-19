@@ -5,8 +5,10 @@
 payload 不必在每一个内核里重新实现 Multiboot/FDT 入口、早期串口、AP 启动
 和复位路径。
 
-本文描述当前已实现的 x86_64 原型以及尚未实现的 QEMU AArch64 / RISC-V 64
-方案。当前只验证 x86_64；AArch64 和 RISC-V 的条目是设计目标，不是已有功能。
+本文描述当前已实现的 x86_64 和 AArch64 原型，以及尚未实现的 QEMU
+RISC-V 64 方案。当前已在 QEMU q35 x86_64 和 QEMU virt AArch64 上验证；RISC-V
+的条目是设计目标，不是已有功能。AArch64 的调研和实现细节另见
+[docs/aarch64.md](aarch64.md)。
 
 ## 1. 范围
 
@@ -41,8 +43,8 @@ payload 不必在每一个内核里重新实现 Multiboot/FDT 入口、早期串
 - 解析并实现完整的 DTS/ACPI 设备模型（原因见第 7 节）；
 - 在真实开发板上替代固件。
 
-ESP32 不在当前范围内。真实板卡（rk3588、sg2002、k3 等）也暂不验证；QEMU
-x86_64 是第一个目标，QEMU AArch64 和 QEMU RISC-V 64 随后，均不修改
+ESP32 不在当前范围内。真实板卡（rk3588、sg2002、k3 等）也暂不验证；当前验证
+QEMU x86_64 和 QEMU virt AArch64，QEMU RISC-V 64 随后，均不修改
 `avatar-next`。
 
 ### 1.2 平台矩阵
@@ -50,7 +52,7 @@ x86_64 是第一个目标，QEMU AArch64 和 QEMU RISC-V 64 随后，均不修�
 | 平台 | 入口/固件接口 | 当前状态 |
 |---|---|---|
 | QEMU q35 x86_64 | Multiboot1 | 已实现，在 kt-demo 中验证 1/4/8 CPU |
-| QEMU virt AArch64 | QEMU/U-Boot handoff，x0 传 DTB；EL2/EL1 入口 | 计划 |
+| QEMU virt AArch64 | raw ARM64 Image，x0 传 DTB；EL2/EL1 入口，FDT + PSCI | 已实现，`make smoke-aarch64` 验证 EL1/EL2/VHE、low/high、SMP |
 | QEMU virt RISC-V 64 | OpenSBI/U-Boot 后的 S-mode，a0=hartid，a1=DTB | 计划 |
 
 VHE 只对 AArch64 有意义，并且是可选能力。x86_64 没有 VHE；当前 x86_64
@@ -62,9 +64,10 @@ boot info 中 `virt_mode` 固定为 `KB_VIRT_NONE`。
 kboot-lab/
 ├── include/kb/
 │   ├── kb.h          # 通用 API、boot info、CPU info、feature/virt 枚举
-│   ├── config.h      # KB_CONFIG_DEBUG、KB_CONFIG_CPU_COUNT 等编译期配置
+│   ├── config.h      # KB_CONFIG_DEBUG、CPU_COUNT、AArch64 配置等
 │   ├── debug.h       # 早期调试输出接口
-│   └── x86_64.h      # x86_64 初始 GDT/页表/引导栈等架构资源
+│   ├── x86_64.h      # x86_64 初始 GDT/页表/引导栈等架构资源
+│   └── aarch64.h     # AArch64 PSCI method、arch_state
 ├── arch/x86_64/
 │   ├── entry.S       # Multiboot1 入口，32→64 位，BSS 清零，调用 C 侧 bootstrap
 │   ├── boot.c        # Multiboot 校验、boot info 构造、payload handoff
@@ -75,11 +78,24 @@ kboot-lab/
 │   ├── ap_trampoline.S
 │   ├── debug.c       # QEMU COM1 早期调试
 │   └── power.c       # QEMU reset/poweroff
-├── tools/amalgamate.py  # 生成发布用单头
+├── arch/aarch64/
+│   ├── entry.S       # ARM64 Image header、EL 选择、栈/BSS、MMU 切换、AP 入口
+│   ├── vectors.S     # EL1/EL2 向量表、EL2 SMC PSCI proxy
+│   ├── boot.c        # EL1/EL2/VHE 初始化、FDT boot info、handoff
+│   ├── fdt.c         # 最小 FDT 解析（memory/cpus/chosen/psci）
+│   ├── mmu.c         # 初始 4 KiB granule 页表、low/high VMA
+│   ├── psci.c        # PSCI HVC/SMC 调用
+│   ├── ap.c          # PSCI CPU_ON、mailbox、AP C 入口
+│   ├── debug.c       # PL011 早期调试
+│   ├── power.c       # PSCI SYSTEM_OFF/RESET
+│   └── internal.h    # AArch64 内部接口、栈/mailbox 常量
+├── tools/amalgamate.py  # 生成同时包含两个架构的单头
 ├── linker/kb_boot.ld # x86_64 boot linker fragment 源文件
-├── kpackage.toml     # kpm 包：generator + 两个 artifact
+├── linker/kb_boot_aarch64.ld # AArch64 boot linker fragment 源文件
+├── tests/aarch64-smoke  # QEMU AArch64 端到端 smoke payload/矩阵
+├── kpackage.toml     # kpm 包：generator + 三个 artifact
 ├── docs/architecture.md
-├── Makefile          # 模块编译检查 + single-header 生成/检查
+├── Makefile          # 双架构模块编译检查 + single-header 生成/检查
 └── README.md
 ```
 
@@ -87,12 +103,14 @@ kboot-lab/
 `NORETURN`、`offsetof`、`PACKED` 等宏。目标构建在 include 路径中提供
 `ktypes.h`，并传入 `KB_CONFIG_*` 编译宏。
 
-源码保持模块化架构；发布时 `tools/amalgamate.py` 把公共头、内部头、C 源和
-两个汇编源合并为单个 `build/single-header/kb.h`，Makefile 同时把
-`linker/kb_boot.ld` 复制到发布目录。生成的单头里，x86_64 汇编以文件作用域的
-`__asm__` 形式嵌入，C 实现和声明以 `KB_IMPLEMENTATION` 为边界；模块化源中的
-include 不会泄漏到单头。kpm 包使用 `[generate]` 调用 `make single-header`，
-发布 `include/kb.h` 和 `linker/kb_boot.ld` 两个 artifact。
+源码保持模块化架构；发布时 `tools/amalgamate.py` 把公共头、两个架构各自的
+内部头、C 源和汇编源合并为单个 `build/single-header/kb.h`，Makefile 同时把
+`linker/kb_boot.ld` 和 `linker/kb_boot_aarch64.ld` 复制到发布目录。生成的单头
+里，两个架构的实现块分别用 `__x86_64__` / `__aarch64__` 条件隔离，汇编以
+文件作用域的 `__asm__` 形式嵌入；C 实现和声明以 `KB_IMPLEMENTATION` 为边界，
+模块化源中的 include 不会泄漏到单头。kpm 包使用 `[generate]` 调用
+`make single-header`，发布 `include/kb.h`、`linker/kb_boot.ld` 和
+`linker/kb_boot_aarch64.ld` 三个 artifact。
 
 `kt-demo` 通过 kpm 消费生成后的单头，并在 `ports/kb/kb_impl.c` 中定义
 `KB_IMPLEMENTATION`。linker script 仍由 payload 持有：入口段位置、边界符号和
@@ -175,12 +193,13 @@ struct kb_boot_info {
 
 - `features`：平台能力，当前定义 `MMU`、`SMP`、`VHE`、`FDT`、`ACPI`。
   功能存在不等于已经启用；例如 AArch64 只有在确实从 EL2 进入并建立 VHE
-  环境后才会同时设置 `KB_FEATURE_VHE` 和 `virt_mode = KB_VIRT_VHE`。
+  环境后才会同时设置 `KB_FEATURE_VHE` 和 `virt_mode = KB_VIRT_VHE`；EL1 启动
+  或 EL2->EL1 下降时 `virt_mode` 保持 `KB_VIRT_NONE`。
 - `arch`、`boot_protocol`、`virt_mode`：让 payload 在不假设编译期目标的情况下
   判断入口来源。
 - `boot_cpu_id`：启动 CPU 的逻辑编号；当前 x86_64 为 0。
 - `cpu_count` / `cpus`：逻辑 CPU 信息和硬件 ID。`cpus[cpu_id]` 的
-  `hardware_id` 在 x86_64 是 APIC ID，在 AArch64 规划中是 MPIDR，在 RISC-V
+  `hardware_id` 在 x86_64 是 APIC ID，在 AArch64 是 FDT 报告的 MPIDR，在 RISC-V
   则是 hartid。
 - `memory_regions`：kb 将固件提供的 memory map 规范化为 64 位
   base/size + `KB_MEMORY_*` 类型。数组由 kb 复制，不是指向固件的原始数组。
@@ -193,7 +212,8 @@ struct kb_boot_info {
   字段；其中的内部指针仍是 bootloader 使用的物理地址。
 - `arch_state`：架构私有状态。x86_64 指向 `struct kb_x86_64_boot_state`，
   其中包含初始 GDT、PML4 和引导栈信息；这些指针在高地址模式下是 VMA，不能
-  直接写入 CR3/GDTR。
+  直接写入 CR3/GDTR。AArch64 指向 `struct kb_aarch64_boot_state`，记录
+  boot/current EL、VHE、PSCI method/proxy、物理 TTBR、向量/栈 VMA 和 DTB PA。
 
 ### 3.2 生命周期和所有权
 
@@ -230,11 +250,22 @@ v1 的 boot info 采用“loader 提供 + 编译期 profile”的混合来源：
 | CPU 硬件 ID | 逻辑编号 `0..N-1`，即 QEMU xAPIC ID |
 | platform_name | 编译期固定的 `"qemu-q35"` |
 | firmware raw data | Multiboot info 指针 |
-| ACPI / FDT | 当前均为 NULL |
+| ACPI / FDT | x86_64 当前均为 NULL |
 
-ACPI MADT、FDT `/cpus` 等运行期发现机制尚未接入。对于 QEMU x86_64 的第一批
-目标，这个静态 profile 足够；真正的运行期发现会放到下一阶段的 platform
-provider。
+AArch64 的平台信息来自 QEMU 传入的 DTB：
+
+| 信息 | AArch64 当前来源 |
+|---|---|
+| memory map | FDT `/memory` 的 `reg` |
+| bootloader name / cmdline | `/chosen/bootargs`（bootloader name 当前为 NULL） |
+| CPU 数量 / 硬件 ID | FDT `/cpus` 下 `cpu`/`cpu@N` 节点的 `reg`（MPIDR） |
+| platform_name | 静态 `"qemu-virt"` |
+| PSCI conduit | `/psci/method`，缺失时按 EL fallback |
+| firmware raw data | 原始 FDT 的 VMA 别名 |
+| ACPI | 当前为 NULL |
+
+ACPI MADT 尚未接入；x86_64 仍使用静态 CPU profile。AArch64 的 FDT 解析是最小
+子集，不处理 `/reserved-memory`、initrd、CPU `status=disabled` 等字段。
 
 ## 4. x86_64 / QEMU q35 / Multiboot1
 
@@ -389,29 +420,36 @@ x86_64 内部流程：
 - 不提供完整的 GDT/TSS/页表所有权模型，初始资源仍通过架构头导出；
 - 只验证 QEMU q35 + KVM/TCG，不验证真实 x86_64 板卡。
 
-## 5. QEMU AArch64 设计目标
+## 5. QEMU AArch64 / raw ARM64 Image / FDT / PSCI
 
-尚未实现；下面记录接口和平台边界，避免后续在 kt-demo 中重复探索。
+已实现。详细调研和设计记录见 [docs/aarch64.md](aarch64.md)。当前实现要点：
 
-- **入口**：QEMU virt / U-Boot 之后的 AArch64 入口，期望通过 `x0` 获得 DTB；
-  入口可能位于 EL2 或 EL1。kb 需要根据实际 CurrentEL 建立最小环境；若在
-  EL2，可按配置选择保持 EL2 或下降 EL1。
-- **VHE**：可选、仅 AArch64。如果从 EL2 进入并启用 VHE，使用
-  `HCR_EL2.E2H` 等寄存器和 EL2 侧虚拟化寄存器，boot info 中设置
-  `KB_FEATURE_VHE` 和 `KB_VIRT_VHE`。没有 EL2 或未启用时保持
-  `KB_VIRT_NONE`。VHE 是后续独立里程碑，不进入 x86_64 或第一版 AArch64
-  交付。
-- **CPU 启动**：通过 PSCI `CPU_ON` 启动非启动 CPU；具体调用方式（SMC/HVC）
-  和 CPU ID 由 FDT 或平台 profile 提供。NON-SECURE 入口和每个 CPU 的栈由
-  payload 回调管理。
-- **关机/复位**：通过 PSCI `SYSTEM_OFF` / `SYSTEM_RESET`。
-- **早期调试**：QEMU virt 的 PL011 UART；编译期开关控制，仍保持无格式库、
-  有界等待的原则。
-- **平台信息**：`fdt` 指针直接传递；memory map、CPU 列表等由后续的
-  platform provider 从 FDT 或可选的静态 profile 生成。第一阶段可以只提供
-  FDT 透传和固定内存 profile，不先写完整 FDT 解析器。
-- **地址空间**：初始 MMU/页表策略尚未定论；payload 不应假设 AArch64 的
-  初始页表布局会与 x86_64 相同。接口上通过 `arch_state` 扩展。
+- **入口**：QEMU virt 以 raw ARM64 Image 加载，`x0` 为 DTB 物理地址；镜像开头
+  放置 64 字节 ARM64 Image header（`text_offset`、`image_size`、`magic` 由
+  linker fragment 校验/填充）。支持 EL1 启动和 EL2 启动。
+- **EL2 处理**：`KB_CONFIG_AARCH64_VHE=1` 且 `ID_AA64MMFR1_EL1.VH != 0` 时
+  设置 `HCR_EL2.E2H/TGE` 保持 EL2；否则安装 EL2 向量表并下降到 EL1。
+- **PSCI proxy**：EL2->EL1 模式下设置 `HCR_EL2.TSC`，EL1 的 SMC trap 到
+  EL2，由 `vectors.S` 转发给 QEMU PSCI，再写回结果。`KB_CONFIG_AARCH64_EL2_PSCI_PROXY=0`
+  可关闭；关闭后 PSCI method 标记为 NONE。
+- **FDT**：只解析 `/memory`、`/cpus`（CPU 节点 `reg`）、`/chosen/bootargs`、
+  `/psci`（method 及可选 function ID 属性）以及根节点 `model`/`compatible`。每项解析前校验 FDT header 和
+  block 范围。
+- **PSCI**：`CPU_ON`、`SYSTEM_OFF`、`SYSTEM_RESET`，以及 VERSION 的标准
+  function ID；conduit 来自 FDT，缺失时 EL2 默认 SMC、EL1 默认 HVC。无 PSCI 时
+  AP 启动返回不支持，关机/复位退化为 `wfe`。
+- **多核**：`kb_cpu_start()` 用 PSCI `CPU_ON` 启动 AP，context_id 是 mailbox
+  物理地址；AP 入口按自己的 `CurrentEL` 处理 EL1/EL2/VHE，再切到调用方栈执行
+  `entry(cpu_id, arg)`。mailbox 单槽，一次启动一个 AP。
+- **地址空间**：4 KiB granule / 48-bit VA，TTBR0 恒等映射 `0..1 GiB` Device、
+  `1..2 GiB` Normal；高地址模式额外把同一物理范围映射到
+  `[KB_VMA_OFFSET, KB_VMA_OFFSET + 2 GiB)`。`KB_VMA_OFFSET` 2 MiB 对齐即可，
+  非 1 GiB 对齐时跨 3 个 L1/L2 窗口。
+- **调试**：QEMU virt PL011，默认基址 `0x09000000`，由
+  `KB_CONFIG_AARCH64_DEBUG_UART_BASE` 覆盖。
+- **关机/复位**：PSCI `SYSTEM_OFF` / `SYSTEM_RESET`；EL2->EL1 模式经 proxy。
+- **不支持**：EL3 启动（明确报错）、真实板卡、52-bit VA、16K/64K granule、
+  KASLR、完整 DTS/ACPI、GIC/定时器驱动（由 payload 负责）。
 
 ## 6. QEMU RISC-V 64 设计目标
 
@@ -445,8 +483,10 @@ x86_64 内部流程：
    “需要哪些字段”收敛清楚，再把结果填入 `kb_boot_info`，不要把 DTS 解析与
    最早期汇编入口耦合。
 
-因此，v1 的 x86_64 使用 “Multiboot memory map + 编译期 QEMU profile”；
-AArch64/RISC-V 使用 “FDT 透传 + 目标 profile/按需小解析” 的过渡方案。
+因此，x86_64 使用 “Multiboot memory map + 编译期 QEMU profile”；
+AArch64 使用 “FDT 透传 + `/memory`、`/cpus`、`/chosen`、`/psci` 的最小解析”；
+RISC-V 仍保留 “FDT 透传 + 目标 profile/按需小解析” 的过渡方案。最小解析器
+位于 `arch/aarch64/fdt.c`，没有引入通用 DTS 解析器依赖。
 
 ## 8. 接口约定
 
@@ -458,10 +498,14 @@ AArch64/RISC-V 使用 “FDT 透传 + 目标 profile/按需小解析” 的过�
 | `kb_system_reset()` | 复位系统；不返回 |
 | `kb_debug_putc/puts/hex64()` | 早期调试输出；`KB_CONFIG_DEBUG=0` 时为空操作 |
 | `KB_CONFIG_DEBUG` | 编译期调试开关；当前 target 的示例是 1 |
-| `KB_CONFIG_CPU_COUNT` | x86_64 当前 CPU profile 数量 |
+| `KB_CONFIG_CPU_COUNT` | x86_64 CPU profile 数量；AArch64 默认 CPU/栈数组容量 |
+| `KB_CONFIG_AARCH64_VHE` | AArch64 是否在 EL2 + VH=1 时启用 VHE（默认 0） |
+| `KB_CONFIG_AARCH64_EL2_PSCI_PROXY` | EL2->EL1 是否安装 SMC PSCI proxy（默认 1） |
+| `KB_CONFIG_AARCH64_GICV3` | 从 EL2 启动时是否设置 ICC_SRE_EL2.Enable（默认 0） |
 | `KB_LOAD_BASE` | payload 链接器/目标配置提供的物理加载基址 |
 | `KB_VMA_OFFSET` | payload 链接器/目标配置提供的 VA - PA 偏移 |
 | `kb_boot.ld` | x86_64 boot linker fragment；定义物理别名和地址约束断言 |
+| `kb_boot_aarch64.ld` | AArch64 boot linker fragment；Image header/物理别名/范围断言 |
 
 通用 API 名称跨架构保持不变；平台差异放入 `arch_state`、`features`、
 `virt_mode` 和对应架构实现中。
@@ -477,19 +521,21 @@ AArch64/RISC-V 使用 “FDT 透传 + 目标 profile/按需小解析” 的过�
 - `kb_system_reset()` 和 `kb_system_poweroff()` 在 QEMU 下的手动验证；
 - 高地址 smoke target 以 `KB_VMA_OFFSET=0xffff800000000000` 启动，验证 C
   入口、boot info 指针、BSS/页表切换和 AP 进入高地址代码；另以非 1 GiB
-  对齐的 2 MiB offset 手动验证双 PD 映射路径。
+  对齐的 2 MiB offset 手动验证双 PD 映射路径；
+- AArch64 `make smoke-aarch64`：raw Image + DTB，EL1、EL2->EL1 PSCI proxy、
+  EL2+VHE（`-cpu max`）、EL1 下 VHE 选项回退、low/high VMA、非 1 GiB 对齐的
+  2 MiB VMA offset、PSCI CPU_ON SMP 均通过；EL3 检测路径在代码中明确报错并
+  停机（本机 QEMU 的 `secure=on` 测试未能实际把 guest 置于 EL3）。
 
 验证环境是本机 QEMU 和 kt-demo 的测试 harness；`kboot-lab` 没有独立的启动
 payload/test runner。仓库的 Makefile 编译模块，并生成/编译单头。
 
 ### 9.2 后续顺序
 
-1. QEMU AArch64：入口（EL2/EL1）、FDT 透传、PSCI CPU_ON/SYSTEM_OFF/SYSTEM_RESET、
-   PL011 早期调试；同时扩展 `kb.h` 生成器和 kpackage support；
-2. AArch64 VHE：仅在 EL2 路径实现，单独开关和验证；
-3. QEMU RISC-V 64：OpenSBI 后 S-mode 入口、SBI HSM/SRST、FDT 透传、调试输出；
-4. 运行期 CPU/memory 发现：ACPI MADT（x86_64）或 FDT（AArch64/RISC-V）按需评估；
-5. 自动化 poweroff/reset 与多架构 boot smoke test。
+1. QEMU RISC-V 64：OpenSBI 后 S-mode 入口、SBI HSM/SRST、FDT 透传、调试输出；
+2. AArch64 真实板卡/EL3/扩展 FDT（reserved-memory、initrd、disabled CPU）；
+3. 运行期 CPU/memory 发现：ACPI MADT（x86_64）或更完整 FDT provider；
+4. 自动化 reset 测试与把 AArch64 smoke 矩阵纳入更大回归。
 
 ## 10. 术语
 

@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Generate the STB-style single-header distribution of kb.
 
-The modular source tree (include/kb/ + arch/x86_64/) remains the source of
-truth. This tool concatenates the public headers, private headers, C sources
-and the x86_64 assembly sources into one file guarded by KB_IMPLEMENTATION.
+The modular source tree (include/kb/ + arch/x86_64/ + arch/aarch64/) remains
+the source of truth. This tool concatenates the public headers, private
+headers, C sources and architecture assembly sources into one file guarded by
+KB_IMPLEMENTATION. x86_64 and AArch64 implementations live in the same header
+and are selected with the compiler's own architecture predefined macros
+(__x86_64__ / __aarch64__).
 
-Assembly sources are embedded as file-scope GNU C asm. The one C-preprocessor
-conditional in entry.S (the early-debug macro) is converted into a C
+Assembly sources are embedded as file-scope GNU C asm. The x86_64 entry.S
+contains one C-preprocessor debug macro; it is converted into a C
 preprocessor conditional around asm strings so KB_CONFIG_DEBUG still works in
 the generated header.
 """
@@ -16,6 +19,7 @@ from __future__ import annotations
 import argparse
 import re
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
@@ -30,22 +34,69 @@ PUBLIC_HEADERS = [
     ROOT / "include/kb/kb.h",
     ROOT / "include/kb/debug.h",
     ROOT / "include/kb/x86_64.h",
+    ROOT / "include/kb/aarch64.h",
 ]
-INTERNAL_HEADERS = [
-    ROOT / "arch/x86_64/io.h",
-    ROOT / "arch/x86_64/multiboot.h",
-    ROOT / "arch/x86_64/internal.h",
+
+
+@dataclass(frozen=True)
+class ArchSources:
+    name: str
+    macro: str
+    internal_headers: list[Path]
+    c_sources: list[Path]
+    asm_sources: list[Path]
+    require_debug_block: bool
+    asm_tail: str = ""
+
+
+ARCHES = [
+    ArchSources(
+        name="x86_64",
+        macro="__x86_64__",
+        internal_headers=[
+            ROOT / "arch/x86_64/io.h",
+            ROOT / "arch/x86_64/multiboot.h",
+            ROOT / "arch/x86_64/internal.h",
+        ],
+        c_sources=[
+            ROOT / "arch/x86_64/debug.c",
+            ROOT / "arch/x86_64/boot.c",
+            ROOT / "arch/x86_64/ap.c",
+            ROOT / "arch/x86_64/power.c",
+        ],
+        asm_sources=[
+            ROOT / "arch/x86_64/entry.S",
+            ROOT / "arch/x86_64/ap_trampoline.S",
+        ],
+        require_debug_block=True,
+        asm_tail=".section .text\n.code64",
+    ),
+    ArchSources(
+        name="aarch64",
+        macro="__aarch64__",
+        internal_headers=[
+            ROOT / "arch/aarch64/internal.h",
+        ],
+        c_sources=[
+            ROOT / "arch/aarch64/debug.c",
+            ROOT / "arch/aarch64/boot.c",
+            ROOT / "arch/aarch64/fdt.c",
+            ROOT / "arch/aarch64/mmu.c",
+            ROOT / "arch/aarch64/psci.c",
+            ROOT / "arch/aarch64/ap.c",
+            ROOT / "arch/aarch64/power.c",
+        ],
+        asm_sources=[
+            ROOT / "arch/aarch64/entry.S",
+            ROOT / "arch/aarch64/vectors.S",
+        ],
+        require_debug_block=False,
+        asm_tail=".section .text",
+    ),
 ]
-C_SOURCES = [
-    ROOT / "arch/x86_64/debug.c",
-    ROOT / "arch/x86_64/boot.c",
-    ROOT / "arch/x86_64/ap.c",
-    ROOT / "arch/x86_64/power.c",
-]
-ASM_SOURCES = [
-    ROOT / "arch/x86_64/entry.S",
-    ROOT / "arch/x86_64/ap_trampoline.S",
-]
+
+INTERNAL_HEADERS = [p for arch in ARCHES for p in arch.internal_headers]
+ALL_SOURCES = [p for arch in ARCHES for p in arch.c_sources + arch.asm_sources]
 
 INCLUDE_RE = re.compile(r'^\s*#\s*include\s+([<"])([^>"]+)[>"]')
 ANY_INCLUDE_RE = re.compile(r"^\s*#\s*include\b")
@@ -74,22 +125,35 @@ def package_version() -> str:
 
 
 def check_file_sets() -> None:
-    expected_public = set(PUBLIC_HEADERS)
-    expected_internal = set(INTERNAL_HEADERS)
-    expected_c = set(C_SOURCES)
-    expected_asm = set(ASM_SOURCES)
-
-    found_public = set((ROOT / "include/kb").glob("*.h"))
-    found_internal = set((ROOT / "arch/x86_64").glob("*.h"))
-    found_c = set((ROOT / "arch/x86_64").glob("*.c"))
-    found_asm = set((ROOT / "arch/x86_64").glob("*.S"))
-
     checks = [
-        ("public header", found_public, expected_public),
-        ("x86_64 header", found_internal, expected_internal),
-        ("x86_64 C source", found_c, expected_c),
-        ("x86_64 assembly source", found_asm, expected_asm),
+        (
+            "public header",
+            set((ROOT / "include/kb").glob("*.h")),
+            set(PUBLIC_HEADERS),
+        )
     ]
+    for arch in ARCHES:
+        directory = ROOT / "arch" / arch.name
+        checks.extend(
+            [
+                (
+                    f"{arch.name} header",
+                    set(directory.glob("*.h")),
+                    set(arch.internal_headers),
+                ),
+                (
+                    f"{arch.name} C source",
+                    set(directory.glob("*.c")),
+                    set(arch.c_sources),
+                ),
+                (
+                    f"{arch.name} assembly source",
+                    set(directory.glob("*.S")),
+                    set(arch.asm_sources),
+                ),
+            ]
+        )
+
     for label, found, expected in checks:
         missing = expected - found
         extra = found - expected
@@ -182,7 +246,7 @@ def split_debug_block(
 ) -> tuple[list[str], list[str], list[str]]:
     """Return (true branch, false branch, remaining lines).
 
-    The source uses explicit comments around exactly one #if KB_CONFIG_DEBUG
+    The source may use explicit comments around exactly one #if KB_CONFIG_DEBUG
     block. The block is converted into a C-preprocessor conditional around
     asm strings by the caller.
     """
@@ -229,7 +293,9 @@ def split_debug_block(
     return true_lines, false_lines, outside
 
 
-def process_assembly(paths: list[Path]) -> tuple[list[str], list[str], list[str]]:
+def process_assembly(
+    paths: list[Path], require_debug_block: bool
+) -> tuple[Optional[list[str]], Optional[list[str]], list[str]]:
     true_branch: Optional[list[str]] = None
     false_branch: Optional[list[str]] = None
     main_lines: list[str] = []
@@ -258,7 +324,7 @@ def process_assembly(paths: list[Path]) -> tuple[list[str], list[str], list[str]
                 continue
             main_lines.append(stripped)
 
-    if true_branch is None or false_branch is None:
+    if require_debug_block and (true_branch is None or false_branch is None):
         raise AmalgamateError("assembly debug block not found")
     return true_branch, false_branch, main_lines
 
@@ -268,22 +334,29 @@ def c_string(line: str) -> str:
     return f'    "{escaped}\\n"'
 
 
-def assembly_block() -> str:
-    true_branch, false_branch, main_lines = process_assembly(ASM_SOURCES)
+def assembly_block(arch: ArchSources) -> str:
+    true_branch, false_branch, main_lines = process_assembly(
+        arch.asm_sources, arch.require_debug_block
+    )
     out: list[str] = []
     out.append("\n")
     out.append("/* ============================================================================\n")
-    out.append(" * x86_64 startup inline assembly (generated from entry.S and ap_trampoline.S)\n")
+    out.append(
+        f" * {arch.name} startup inline assembly "
+        f"(generated from {', '.join(rel(p) for p in arch.asm_sources)})\n"
+    )
     out.append(" * ========================================================================== */\n")
     out.append("__asm__(\n")
-    out.append("#if KB_CONFIG_DEBUG\n")
-    out.extend(c_string(line) for line in true_branch)
-    out.append("#else\n")
-    out.extend(c_string(line) for line in false_branch)
-    out.append("#endif\n")
+    if true_branch is not None and false_branch is not None:
+        out.append("#if KB_CONFIG_DEBUG\n")
+        out.extend(c_string(line) for line in true_branch)
+        out.append("#else\n")
+        out.extend(c_string(line) for line in false_branch)
+        out.append("#endif\n")
     out.extend(c_string(line) for line in main_lines)
-    out.append(c_string(".section .text"))
-    out.append(c_string(".code64"))
+    if arch.asm_tail:
+        for line in arch.asm_tail.splitlines():
+            out.append(c_string(line))
     out.append(");\n")
     return "\n".join(out)
 
@@ -295,9 +368,9 @@ def preamble() -> str:
         "/*",
         f" * kb single-header distribution, version {version}",
         " *",
-        " * Generated by tools/amalgamate.py from include/kb/ + arch/x86_64/.",
-        " * Do not edit this file directly; edit the modular sources and run",
-        " * `make single-header`.",
+        " * Generated by tools/amalgamate.py from include/kb/ + arch/x86_64/ +",
+        " * arch/aarch64/. Do not edit this file directly; edit the modular",
+        " * sources and run `make single-header`.",
         " *",
         " * STB-style usage:",
         " *   In exactly one C translation unit:",
@@ -306,9 +379,13 @@ def preamble() -> str:
         " *   In every other translation unit:",
         ' *     #include "kb.h"',
         " *",
+        " * The implementation is selected by the compiler architecture predefined",
+        " * macros: __x86_64__ uses the x86_64/Multiboot1 backend, __aarch64__ uses",
+        " * the AArch64/QEMU-virt + FDT/PSCI backend.",
+        " *",
         " * This header depends on ktypes.h for its base types.",
         " * The payload's linker script must place the boot entry at the image start",
-        " * and define the Multiboot boundary symbols for x86_64.",
+        " * and include kb_boot.ld (x86_64) or kb_boot_aarch64.ld (AArch64).",
         " *",
         " * License:",
         " *",
@@ -337,13 +414,21 @@ def generate() -> tuple[str, int, int, int]:
 
     parts.append("\n#ifdef KB_IMPLEMENTATION\n")
     parts.append("/* Implementation section: only compiled in one translation unit. */\n")
-    parts.append(assembly_block())
-    for path in INTERNAL_HEADERS:
-        parts.append(section("implementation helper", path))
-        parts.append(strip_includes(path, "internal"))
-    for path in C_SOURCES:
-        parts.append(section("implementation source", path))
-        parts.append(strip_includes(path, "source"))
+    for arch in ARCHES:
+        parts.append(f"\n#if defined({arch.macro})\n")
+        parts.append(assembly_block(arch))
+        for path in arch.internal_headers:
+            parts.append(section("implementation helper", path))
+            parts.append(strip_includes(path, "internal"))
+        for path in arch.c_sources:
+            parts.append(section("implementation source", path))
+            parts.append(strip_includes(path, "source"))
+        parts.append(f"\n#endif /* {arch.macro} */\n")
+    parts.append(
+        "\n#if !defined(__x86_64__) && !defined(__aarch64__)\n"
+        "#error \"kb: unsupported target architecture\"\n"
+        "#endif\n"
+    )
     parts.append("\n#endif /* KB_IMPLEMENTATION */\n")
     parts.append(f"#endif /* {OUTER_GUARD} */\n")
 
@@ -360,7 +445,8 @@ def generate() -> tuple[str, int, int, int]:
             raise AmalgamateError(
                 "generated header still contains an unexpected active #include"
             )
-    return text, len(PUBLIC_HEADERS), len(INTERNAL_HEADERS), len(C_SOURCES) + len(ASM_SOURCES)
+    source_count = len(ALL_SOURCES)
+    return text, len(PUBLIC_HEADERS), len(INTERNAL_HEADERS), source_count
 
 
 def main(argv: Optional[list[str]] = None) -> int:
