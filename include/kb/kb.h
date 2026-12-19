@@ -16,7 +16,8 @@ enum kb_arch {
 enum kb_boot_protocol {
     KB_BOOT_PROTOCOL_UNKNOWN = 0,
     KB_BOOT_PROTOCOL_MULTIBOOT1 = 1,
-    KB_BOOT_PROTOCOL_ARM64_IMAGE = 2
+    KB_BOOT_PROTOCOL_ARM64_IMAGE = 2,
+    KB_BOOT_PROTOCOL_SBI = 3
 };
 
 enum kb_virt_mode {

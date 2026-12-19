@@ -1,6 +1,6 @@
 [package]
 name = "kb"
-version = "0.3.0"
+version = "0.4.0"
 license = "MIT"
 contract = "kb-1"
 repository = "https://github.com/pengzechen/kboot-lab"
@@ -8,12 +8,12 @@ include = ["include"]
 
 [generate]
 argv = ["make", "single-header"]
-version = "0.3.0"
+version = "0.4.0"
 
 [support]
-arch = ["x86_64", "aarch64"]
+arch = ["x86_64", "aarch64", "riscv64"]
 platform = ["qemu-q35", "qemu-virt"]
-boot = ["multiboot1", "arm64-image"]
+boot = ["multiboot1", "arm64-image", "sbi"]
 
 [[artifact]]
 from = "build/single-header/kb.h"
@@ -26,6 +26,10 @@ to = "linker/kb_boot.ld"
 [[artifact]]
 from = "build/single-header/kb_boot_aarch64.ld"
 to = "linker/kb_boot_aarch64.ld"
+
+[[artifact]]
+from = "build/single-header/kb_boot_riscv64.ld"
+to = "linker/kb_boot_riscv64.ld"
 
 [[dependency]]
 name = "ktypes"

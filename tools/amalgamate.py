@@ -35,21 +35,24 @@ PUBLIC_HEADERS = [
     ROOT / "include/kb/debug.h",
     ROOT / "include/kb/x86_64.h",
     ROOT / "include/kb/aarch64.h",
+    ROOT / "include/kb/riscv64.h",
 ]
 
 COMMON_INTERNAL_HEADERS = [
     ROOT / "platform/common/platform.h",
+    ROOT / "platform/common/console.h",
 ]
 PLATFORM_SOURCES = [
     ROOT / "platform/qemu-q35-x86_64/platform.c",
     ROOT / "platform/qemu-virt-aarch64/platform.c",
+    ROOT / "platform/qemu-virt-riscv64/platform.c",
 ]
 
 
 @dataclass(frozen=True)
 class ArchSources:
     name: str
-    macro: str
+    condition: str
     internal_headers: list[Path]
     c_sources: list[Path]
     asm_sources: list[Path]
@@ -60,7 +63,7 @@ class ArchSources:
 ARCHES = [
     ArchSources(
         name="x86_64",
-        macro="__x86_64__",
+        condition="defined(__x86_64__)",
         internal_headers=[
             ROOT / "arch/x86_64/io.h",
             ROOT / "arch/x86_64/multiboot.h",
@@ -81,7 +84,7 @@ ARCHES = [
     ),
     ArchSources(
         name="aarch64",
-        macro="__aarch64__",
+        condition="defined(__aarch64__)",
         internal_headers=[
             ROOT / "arch/aarch64/internal.h",
         ],
@@ -96,6 +99,27 @@ ARCHES = [
         asm_sources=[
             ROOT / "arch/aarch64/entry.S",
             ROOT / "arch/aarch64/vectors.S",
+        ],
+        require_debug_block=False,
+        asm_tail=".section .text",
+    ),
+    ArchSources(
+        name="riscv64",
+        condition="defined(__riscv) && __riscv_xlen == 64",
+        internal_headers=[
+            ROOT / "arch/riscv64/internal.h",
+        ],
+        c_sources=[
+            ROOT / "arch/riscv64/debug.c",
+            ROOT / "arch/riscv64/boot.c",
+            ROOT / "arch/riscv64/mmu.c",
+            ROOT / "arch/riscv64/sbi.c",
+            ROOT / "arch/riscv64/ap.c",
+            ROOT / "arch/riscv64/power.c",
+        ],
+        asm_sources=[
+            ROOT / "arch/riscv64/entry.S",
+            ROOT / "arch/riscv64/trap.S",
         ],
         require_debug_block=False,
         asm_tail=".section .text",
@@ -404,8 +428,8 @@ def preamble() -> str:
         " *",
         " * The implementation is selected by the compiler architecture predefined",
         " * macros: __x86_64__ uses the x86_64/Multiboot1 backend, __aarch64__ uses",
-        " * the AArch64 backend. Platform profiles live in platform/ and are selected",
-        " * by KB_CONFIG_PLATFORM.",
+        " * the AArch64 backend, __riscv (RV64) uses the RISC-V 64/SBI backend.",
+        " * Platform profiles live in platform/ and are selected by KB_CONFIG_PLATFORM.",
         " *",
         " * This header depends on ktypes.h for its base types.",
         " * The payload's linker script must place the boot entry at the image start",
@@ -442,7 +466,7 @@ def generate() -> tuple[str, int, int, int]:
         parts.append(section("platform helper", path))
         parts.append(strip_includes(path, "internal"))
     for arch in ARCHES:
-        parts.append(f"\n#if defined({arch.macro})\n")
+        parts.append(f"\n#if {arch.condition}\n")
         parts.append(assembly_block(arch))
         for path in arch.internal_headers:
             parts.append(section("implementation helper", path))
@@ -450,12 +474,13 @@ def generate() -> tuple[str, int, int, int]:
         for path in arch.c_sources:
             parts.append(section("implementation source", path))
             parts.append(strip_includes(path, "source"))
-        parts.append(f"\n#endif /* {arch.macro} */\n")
+        parts.append(f"\n#endif /* {arch.name} */\n")
     for path in PLATFORM_SOURCES:
         parts.append(section("platform profile", path))
         parts.append(strip_includes(path, "source"))
     parts.append(
-        "\n#if !defined(__x86_64__) && !defined(__aarch64__)\n"
+        "\n#if !defined(__x86_64__) && !defined(__aarch64__) && \\\n"
+        "    !(defined(__riscv) && __riscv_xlen == 64)\n"
         "#error \"kb: unsupported target architecture\"\n"
         "#endif\n"
     )

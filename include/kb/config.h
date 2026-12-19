@@ -5,12 +5,12 @@
  * kb 编译期配置。
  *
  * 宿主/构建系统可以在包含 kb 头文件前用 -D 覆盖这些宏；默认值适合
- * QEMU x86_64 / AArch64 原型。生产构建建议关闭早期调试输出。
+ * QEMU x86_64 / AArch64 / RISC-V 64 原型。生产构建建议关闭早期调试输出。
  *
  * KB_CONFIG_DEBUG=1 时，x86_64 入口会先在 32 位阶段和进入长模式后向
  * COM1 各输出一个原始心跳字符（K / L），随后才由 C 代码输出可读的
- * boot info 摘要；AArch64 使用 QEMU virt 的 PL011 输出摘要。心跳/摘要
- * 用于定位“连 C 都还没到”的启动问题。
+ * boot info 摘要；AArch64 使用 QEMU virt 的 PL011，RISC-V 使用 QEMU
+ * virt 的 NS16550 输出摘要。心跳/摘要用于定位“连 C 都还没到”的启动问题。
  */
 
 #ifndef KB_CONFIG_DEBUG
@@ -37,6 +37,7 @@
 #define KB_PLATFORM_QEMU_Q35_X86_64  1U
 #define KB_PLATFORM_QEMU_VIRT_AARCH64 2U
 #define KB_PLATFORM_RK3588_AARCH64   3U
+#define KB_PLATFORM_QEMU_VIRT_RISCV64 4U
 
 #ifndef KB_CONFIG_PLATFORM
 #define KB_CONFIG_PLATFORM KB_PLATFORM_AUTO
@@ -46,6 +47,9 @@
 #if defined(__aarch64__)
 #undef KB_CONFIG_PLATFORM
 #define KB_CONFIG_PLATFORM KB_PLATFORM_QEMU_VIRT_AARCH64
+#elif defined(__riscv) && __riscv_xlen == 64
+#undef KB_CONFIG_PLATFORM
+#define KB_CONFIG_PLATFORM KB_PLATFORM_QEMU_VIRT_RISCV64
 #elif defined(__x86_64__)
 #undef KB_CONFIG_PLATFORM
 #define KB_CONFIG_PLATFORM KB_PLATFORM_QEMU_Q35_X86_64
@@ -54,10 +58,15 @@
 
 /*
  * 平台 profile 使用的默认单一 RAM 区域；平台文件可覆盖或提供多段映射。
- * QEMU virt 默认 0x40000000 + 256 MiB。
+ * QEMU AArch64 默认 0x40000000 + 256 MiB；QEMU RV64 默认 0x80000000 +
+ * 256 MiB。
  */
 #ifndef KB_CONFIG_PLATFORM_RAM_BASE
+#if defined(__riscv) && __riscv_xlen == 64
+#define KB_CONFIG_PLATFORM_RAM_BASE 0x80000000ULL
+#else
 #define KB_CONFIG_PLATFORM_RAM_BASE 0x40000000ULL
+#endif
 #endif
 
 #ifndef KB_CONFIG_PLATFORM_RAM_SIZE
@@ -66,6 +75,26 @@
 
 #ifndef KB_CONFIG_MAX_MEMORY_REGIONS
 #define KB_CONFIG_MAX_MEMORY_REGIONS 32U
+#endif
+
+/*
+ * RISC-V 64 配置。
+ *
+ * KB_CONFIG_RISCV64_MAX_CPUS: RV64 侧 CPU/栈数组容量；默认沿用
+ * KB_CONFIG_CPU_COUNT。
+ *
+ * KB_CONFIG_RISCV64_DEBUG_UART_BASE: QEMU virt NS16550A 物理基址。
+ */
+#ifndef KB_CONFIG_RISCV64_MAX_CPUS
+#define KB_CONFIG_RISCV64_MAX_CPUS KB_CONFIG_CPU_COUNT
+#endif
+
+#if KB_CONFIG_RISCV64_MAX_CPUS < 1
+#error "KB_CONFIG_RISCV64_MAX_CPUS must be at least 1"
+#endif
+
+#ifndef KB_CONFIG_RISCV64_DEBUG_UART_BASE
+#define KB_CONFIG_RISCV64_DEBUG_UART_BASE 0x10000000ULL
 #endif
 
 /*

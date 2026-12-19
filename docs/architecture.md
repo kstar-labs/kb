@@ -5,10 +5,10 @@
 payload 不必在每一个内核里重新实现 Multiboot/FDT 入口、早期串口、AP 启动
 和复位路径。
 
-本文描述当前已实现的 x86_64 和 AArch64 原型，以及尚未实现的 QEMU
-RISC-V 64 方案。当前已在 QEMU q35 x86_64 和 QEMU virt AArch64 上验证；RISC-V
-的条目是设计目标，不是已有功能。AArch64 的调研和实现细节另见
-[docs/aarch64.md](aarch64.md)。
+本文描述当前已实现的 x86_64、AArch64 和 RISC-V 64 原型。当前已在 QEMU q35
+x86_64、QEMU virt AArch64 和 QEMU virt RISC-V 64 上验证。AArch64 的调研和
+实现细节见 [docs/aarch64.md](aarch64.md)，RISC-V 64 的设计与实现记录见
+[docs/riscv64.md](riscv64.md)。
 
 ## 1. 范围
 
@@ -44,7 +44,7 @@ RISC-V 64 方案。当前已在 QEMU q35 x86_64 和 QEMU virt AArch64 上验证�
 - 在真实开发板上替代固件。
 
 ESP32 不在当前范围内。真实板卡（rk3588、sg2002、k3 等）也暂不验证；当前验证
-QEMU x86_64 和 QEMU virt AArch64，QEMU RISC-V 64 随后，均不修改
+QEMU x86_64、QEMU virt AArch64 和 QEMU virt RISC-V 64，均不修改
 `avatar-next`。
 
 ### 1.2 平台矩阵
@@ -53,7 +53,7 @@ QEMU x86_64 和 QEMU virt AArch64，QEMU RISC-V 64 随后，均不修改
 |---|---|---|
 | QEMU q35 x86_64 | Multiboot1 | 已实现，在 kt-demo 中验证 1/4/8 CPU |
 | QEMU virt AArch64 | raw ARM64 Image，x0 传 DTB；EL2/EL1 入口，FDT + PSCI | 已实现，`make smoke-aarch64` 验证 EL1/EL2/VHE、low/high、SMP |
-| QEMU virt RISC-V 64 | OpenSBI/U-Boot 后的 S-mode，a0=hartid，a1=DTB | 计划 |
+| QEMU virt RISC-V 64 | raw binary，OpenSBI 后 S-mode，a0=hartid，a1=DTB；SBI HSM/SRST | 已实现，`make smoke-riscv64` 验证 low/high、SMP |
 
 VHE 只对 AArch64 有意义，并且是可选能力。x86_64 没有 VHE；当前 x86_64
 boot info 中 `virt_mode` 固定为 `KB_VIRT_NONE`。
@@ -67,10 +67,13 @@ kboot-lab/
 │   ├── config.h      # KB_CONFIG_DEBUG、CPU_COUNT、平台/ AArch64 配置等
 │   ├── debug.h       # 早期调试输出接口
 │   ├── x86_64.h      # x86_64 初始 GDT/页表/引导栈等架构资源
-│   └── aarch64.h     # AArch64 PSCI method、arch_state
+│   ├── aarch64.h     # AArch64 PSCI method、arch_state
+│   └── riscv64.h     # RISC-V SBI/arch_state
 ├── platform/
-│   ├── common/platform.h     # 平台描述符、内存窗口、console/PSCI 类型
+│   ├── common/platform.h     # 平台描述符、内存窗口、console/PSCI/SBI 类型
+│   ├── common/console.h      # PL011/8250 MMIO 调试后端
 │   ├── qemu-virt-aarch64/platform.c
+│   ├── qemu-virt-riscv64/platform.c
 │   └── qemu-q35-x86_64/platform.c
 ├── arch/x86_64/
 │   ├── entry.S       # Multiboot1 入口，32→64 位，BSS 清零，调用 C 侧 bootstrap
@@ -92,13 +95,25 @@ kboot-lab/
 │   ├── debug.c       # PL011 早期调试
 │   ├── power.c       # PSCI SYSTEM_OFF/RESET
 │   └── internal.h    # AArch64 内部接口、栈/mailbox 常量
-├── tools/amalgamate.py  # 生成同时包含两个架构的单头
+├── arch/riscv64/
+│   ├── entry.S       # OpenSBI S-mode 入口、栈/BSS、MMU 切换、AP 入口
+│   ├── trap.S        # 最小 S-mode trap 入口
+│   ├── boot.c        # boot info 构造、handoff
+│   ├── mmu.c         # Sv39 初始页表、low/high VMA
+│   ├── sbi.c         # SBI BASE/HSM/SRST 调用
+│   ├── ap.c          # SBI HSM hart_start、mailbox、AP C 入口
+│   ├── debug.c       # NS16550A 调试封装
+│   ├── power.c       # SBI SRST 关机/复位
+│   └── internal.h    # RV64 内部接口、栈/mailbox 常量
+├── tools/amalgamate.py  # 生成同时包含三个架构的单头
 ├── linker/kb_boot.ld # x86_64 boot linker fragment 源文件
 ├── linker/kb_boot_aarch64.ld # AArch64 boot linker fragment 源文件
+├── linker/kb_boot_riscv64.ld # RISC-V 64 boot linker fragment 源文件
 ├── tests/aarch64-smoke  # QEMU AArch64 端到端 smoke payload/矩阵
+├── tests/riscv64-smoke  # QEMU RISC-V 64 端到端 smoke payload/矩阵
 ├── kpackage.toml     # kpm 包：generator + 三个 artifact
 ├── docs/architecture.md
-├── Makefile          # 双架构模块编译检查 + single-header 生成/检查
+├── Makefile          # 三架构模块编译检查 + single-header 生成/检查
 └── README.md
 ```
 
@@ -106,14 +121,16 @@ kboot-lab/
 `NORETURN`、`offsetof`、`PACKED` 等宏。目标构建在 include 路径中提供
 `ktypes.h`，并传入 `KB_CONFIG_*` 编译宏。
 
-源码保持模块化架构；发布时 `tools/amalgamate.py` 把公共头、两个架构各自的
+源码保持模块化架构；发布时 `tools/amalgamate.py` 把公共头、三个架构各自的
 内部头、C 源和汇编源合并为单个 `build/single-header/kb.h`，Makefile 同时把
-`linker/kb_boot.ld` 和 `linker/kb_boot_aarch64.ld` 复制到发布目录。生成的单头
-里，两个架构的实现块分别用 `__x86_64__` / `__aarch64__` 条件隔离，汇编以
-文件作用域的 `__asm__` 形式嵌入；C 实现和声明以 `KB_IMPLEMENTATION` 为边界，
-模块化源中的 include 不会泄漏到单头。kpm 包使用 `[generate]` 调用
-`make single-header`，发布 `include/kb.h`、`linker/kb_boot.ld` 和
-`linker/kb_boot_aarch64.ld` 三个 artifact。
+`linker/kb_boot.ld`、`linker/kb_boot_aarch64.ld` 和
+`linker/kb_boot_riscv64.ld` 复制到发布目录。生成的单头里，三个架构的实现块
+分别用 `__x86_64__` / `__aarch64__` / `__riscv && __riscv_xlen == 64` 条件
+隔离，汇编以文件作用域的 `__asm__` 形式嵌入；C 实现和声明以
+`KB_IMPLEMENTATION` 为边界，模块化源中的 include 不会泄漏到单头。kpm 包使用
+`[generate]` 调用 `make single-header`，发布 `include/kb.h`、
+`linker/kb_boot.ld`、`linker/kb_boot_aarch64.ld` 和
+`linker/kb_boot_riscv64.ld` 四个 artifact。
 
 `kt-demo` 通过 kpm 消费生成后的单头，并在 `ports/kb/kb_impl.c` 中定义
 `KB_IMPLEMENTATION`。linker script 仍由 payload 持有：入口段位置、边界符号和
@@ -269,6 +286,18 @@ AArch64 的平台信息来自 QEMU 传入的 DTB：
 
 kb 不解析 DTS；平台信息由开发者或工具阅读 DTS 后填写到 platform profile。
 x86_64 仍使用 Multiboot memory map 与 `platform/qemu-q35-x86_64`。
+
+RISC-V 64 的平台信息来自 `platform/qemu-virt-riscv64`：
+
+| 信息 | RISC-V 64 当前来源 |
+|---|---|
+| memory map | 静态 profile：OpenSBI 保留区 reserved + 其余 RAM usable |
+| bootloader name / cmdline | platform profile 字段（当前均为 NULL） |
+| CPU 数量 / 硬件 ID | `KB_CONFIG_CPU_COUNT` + `cpu_hw_base=0/stride=1`（hartid） |
+| platform_name | 静态 `"qemu-virt"` |
+| SBI 能力 | 运行时 `BASE.probe_extension` 探测 HSM/SRST |
+| firmware raw data | 入口 `a1` 传入的 DTB 的 VMA 别名（`fdt_size` 为 0） |
+| ACPI | 当前为 NULL |
 
 ## 4. x86_64 / QEMU q35 / Multiboot1
 
@@ -456,18 +485,24 @@ x86_64 内部流程：
 - **不支持**：EL3 启动（明确报错）、真实板卡、52-bit VA、16K/64K granule、
   KASLR、完整 DTS/ACPI、GIC/定时器驱动（由 payload 负责）。
 
-## 6. QEMU RISC-V 64 设计目标
+## 6. QEMU RISC-V 64 / OpenSBI / SBI
 
-尚未实现。
+已实现；设计与实现记录见 [docs/riscv64.md](riscv64.md)。当前实现要点：
 
-- **入口**：OpenSBI 之后的 S-mode；`a0` 为启动 hartid，`a1` 为 DTB。
-- **CPU 启动**：SBI HSM `HART_START`。
-- **关机/复位**：SBI SRST `SHUTDOWN` / `RESET`。
-- **早期调试**：OpenSBI 调试控制台或 QEMU NS16550；由目标选择。
-- **平台信息**：FDT 透传；hart 数量/hartid 列表可在后续从 FDT 或平台
-  profile 获取。当前 x86_64 的 `cpus`/`memory_regions` 字段可直接复用。
-- **地址空间**：openSBI 已经把机器带入 S-mode；kb 不需要实现 M-mode
-  固件，不应把 OpenSBI 的逻辑放进 kb。
+- **入口**：OpenSBI 之后的 S-mode，`a0` 为启动 hartid，`a1` 为 DTB 物理地址；
+  第一版使用 raw binary，入口固定在 `0x80200000`；
+- **平台信息**：`platform/qemu-virt-riscv64/platform.c` 静态提供 RAM/device
+  窗口、CPU/hartid、NS16550A 调试串口和 SBI 电源策略；运行时不解析 DTS，
+  DTB 仅原始指针透传；boot info 区分 OpenSBI 保留区与可用 RAM；
+- **CPU 启动**：SBI HSM `hart_start`，AP 入口在 S-mode 复用 BSP 的页表；
+- **关机/复位**：SBI SRST `SHUTDOWN` / `COLD_REBOOT`；
+- **地址空间**：Sv39，4 KiB 页 / 2 MiB megapage，支持 low/high VMA；
+- **早期调试**：QEMU virt NS16550A（`0x10000000`），与 AArch64 共用
+  `platform/common/console.h` 后端；
+- **Linker**：`linker/kb_boot_riscv64.ld`，物理别名和
+  `KB_PHYS_MAP_BASE/END` 限制与 AArch64 对齐；入口无 RISC-V Image header；
+- **不实现**：M-mode 固件、SBI 服务端、运行期 DTS/ACPI、Sv48/Sv57、真实板卡、
+  PLIC/AIA/定时器驱动（由 payload 负责）。
 
 ## 7. 平台信息与 DTS 决策
 
@@ -509,10 +544,15 @@ x86_64 继续使用 Multiboot memory map；AArch64/RISC-V 使用静态 platform 
 | `KB_CONFIG_AARCH64_VHE` | AArch64 是否在 EL2 + VH=1 时启用 VHE（默认 0） |
 | `KB_CONFIG_AARCH64_EL2_PSCI_PROXY` | EL2->EL1 是否安装 SMC PSCI proxy（默认 1） |
 | `KB_CONFIG_AARCH64_GICV3` | 从 EL2 启动时是否设置 ICC_SRE_EL2.Enable（默认 0） |
+| `KB_PLATFORM_QEMU_VIRT_RISCV64` | QEMU virt RISC-V 64 platform profile |
+| `KB_CONFIG_RISCV64_MAX_CPUS` | RV64 CPU/栈数组容量；默认 `KB_CONFIG_CPU_COUNT` |
+| `KB_CONFIG_RISCV64_DEBUG_UART_BASE` | RV64 NS16550A 基址，默认 `0x10000000` |
+| `KB_BOOT_PROTOCOL_SBI` | OpenSBI/其他 SBI 固件的 RISC-V 交接协议值 |
 | `KB_LOAD_BASE` | payload 链接器/目标配置提供的物理加载基址 |
 | `KB_VMA_OFFSET` | payload 链接器/目标配置提供的 VA - PA 偏移 |
 | `kb_boot.ld` | x86_64 boot linker fragment；定义物理别名和地址约束断言 |
 | `kb_boot_aarch64.ld` | AArch64 boot linker fragment；Image header/物理别名/范围断言 |
+| `kb_boot_riscv64.ld` | RISC-V 64 boot linker fragment；raw entry/物理别名/范围断言 |
 | `KB_PHYS_MAP_BASE/END` | target 提供的 AArch64 初始物理映射范围；QEMU 默认 `0x40000000..0x80000000` |
 | `KB_IMAGE_TEXT_OFFSET` | 可选覆盖 Image header 的 `text_offset`（默认 `KB_LOAD_BASE & 0x1FFFFF`） |
 
@@ -534,17 +574,20 @@ x86_64 继续使用 Multiboot memory map；AArch64/RISC-V 使用静态 platform 
 - AArch64 `make smoke-aarch64`：raw Image + DTB，EL1、EL2->EL1 PSCI proxy、
   EL2+VHE（`-cpu max`）、EL1 下 VHE 选项回退、low/high VMA、非 1 GiB 对齐的
   2 MiB VMA offset、PSCI CPU_ON SMP 均通过；EL3 检测路径在代码中明确报错并
-  停机（本机 QEMU 的 `secure=on` 测试未能实际把 guest 置于 EL3）。
+  停机（本机 QEMU 的 `secure=on` 测试未能实际把 guest 置于 EL3）；
+- RISC-V 64 `make smoke-riscv64`：raw binary + OpenSBI，low/high VMA、非 1 GiB
+  对齐的 high VMA offset、SBI HSM SMP、SBI SRST 关机均通过。
 
 验证环境是本机 QEMU 和 kt-demo 的测试 harness；`kboot-lab` 没有独立的启动
 payload/test runner。仓库的 Makefile 编译模块，并生成/编译单头。
 
 ### 9.2 后续顺序
 
-1. QEMU RISC-V 64：OpenSBI 后 S-mode 入口、SBI HSM/SRST、FDT 透传、调试输出；
-2. AArch64 真实板卡：新增 `platform/rk3588-aarch64` 等静态 profile，并泛化
+1. AArch64 真实板卡：新增 `platform/rk3588-aarch64` 等静态 profile，并泛化
    linker/初始映射约束到非 QEMU 物理布局；
-3. 运行期 CPU/memory 发现：ACPI MADT（x86_64）；AArch64 初期坚持静态 profile；
+2. RISC-V 64 真实板卡 / Sv48 / AIA / 非连续 hartid；
+3. 运行期 CPU/memory 发现：ACPI MADT（x86_64）；AArch64/RISC-V 初期坚持
+   静态 profile；
 4. 自动化 reset 测试与把 AArch64 smoke 矩阵纳入更大回归。
 
 ## 10. 术语

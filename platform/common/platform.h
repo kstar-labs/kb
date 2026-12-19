@@ -30,7 +30,8 @@ enum kb_platform_console {
 enum kb_platform_power {
     KB_PLATFORM_POWER_NONE = 0,
     KB_PLATFORM_POWER_PSCI,
-    KB_PLATFORM_POWER_QEMU_Q35
+    KB_PLATFORM_POWER_QEMU_Q35,
+    KB_PLATFORM_POWER_SBI
 };
 
 enum kb_platform_psci_policy {
