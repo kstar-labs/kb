@@ -7,6 +7,7 @@
 
 #include "kb/kb.h"
 #include "internal.h"
+#include "../../platform/common/platform.h"
 #include "io.h"
 
 
@@ -19,6 +20,12 @@ static NORETURN void kb_halt_forever(void)
 
 NORETURN void kb_system_reset(void)
 {
+    const struct kb_platform_desc *platform = kb_platform_desc();
+
+    if (platform == NULL ||
+        platform->power_kind != KB_PLATFORM_POWER_QEMU_Q35)
+        kb_halt_forever();
+
     __asm__ volatile("cli");
 
     /* 请先清空 8042 输入缓冲区，再通过键盘控制器触发 pulse reset。 */
@@ -32,6 +39,12 @@ NORETURN void kb_system_reset(void)
 
 NORETURN void kb_system_poweroff(void)
 {
+    const struct kb_platform_desc *platform = kb_platform_desc();
+
+    if (platform == NULL ||
+        platform->power_kind != KB_PLATFORM_POWER_QEMU_Q35)
+        kb_halt_forever();
+
     __asm__ volatile("cli");
 
     /* QEMU q35 常用 ACPI S5 入口；保留更老的 QEMU 兼容写入顺序。 */

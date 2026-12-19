@@ -1,6 +1,8 @@
 # kb AArch64 / QEMU virt 调研与实现方案
 
-状态：**已实现**（QEMU virt；EL1、EL2->EL1 PSCI proxy、EL2+VHE；low/high VMA；FDT；PSCI SMP）。本文记录 AArch64 后端的目标、QEMU 实测结论、设计和实现说明；已实现部分以 `arch/aarch64/`、`include/kb/aarch64.h`、`linker/kb_boot_aarch64.ld` 和 `tests/aarch64-smoke/` 为准。
+状态：**已实现**（QEMU virt；EL1、EL2->EL1 PSCI proxy、EL2+VHE；low/high VMA；静态 platform profile；PSCI SMP）。本文记录 AArch64 后端的目标、QEMU 实测结论、设计和实现说明；已实现部分以 `platform/`、`arch/aarch64/`、`include/kb/aarch64.h`、`linker/kb_boot_aarch64.ld` 和 `tests/aarch64-smoke/` 为准。
+
+> **实现说明（平台优先 / 暂不运行时解析 DTS）**：项目初期决定 kb 运行时不解析 DTS。平台资源（内存窗口、CPU 列表、UART、PSCI/GIC 策略）由 `platform/<name>/platform.c` 静态填写；开发者或工具阅读 DTS 后把值写入对应的 platform profile。firmware 传入的 DTB 只作为原始指针透传到 boot info，`fdt_size` 为 0。本文第 5 节中按 FDT 自动生成 memory/cpu/psci 的设计保留为后续可选方向，当前实现以 `platform/qemu-virt-aarch64/platform.c` 为准。
 
 ## 1. 目标与边界
 
@@ -386,10 +388,10 @@ __kb_pa_saved_dtb
 以及：
 
 - AArch64 Image header 位于物理镜像开头；
-- Image header 的 `text_offset` 对应 `KB_LOAD_BASE - 0x40000000`；
+- Image header 的 `text_offset` 默认按 `KB_LOAD_BASE & 0x1FFFFF` 推导（`KB_IMAGE_TEXT_OFFSET` 可覆盖）；
 - `image_size` 从链接符号计算；
 - code0 是到启动入口的相对分支；
-- 断言 `KB_LOAD_BASE`、`KB_VMA_OFFSET`、镜像/BSS、初页表范围合法；
+- 断言 `KB_LOAD_BASE`、`KB_VMA_OFFSET`、镜像/BSS、初始物理映射范围（`KB_PHYS_MAP_BASE/END`）合法；
 - 高地址模式下所有启动前代码通过 `__kb_pa_*` 访问数据。
 
 ## 5. FDT 与 boot info
@@ -681,5 +683,5 @@ EL3:
 - [x] 已跑通 EL2→EL1 + PSCI proxy 的最小 probe；
 - [x] 已验证 EL2 + VHE 的 `HCR_EL2.E2H/TGE` 路径；
 - [x] 已实现 MMU low/high VMA（含非 1 GiB 对齐的 2 MiB offset）；
-- [x] 已接 FDT、boot info、AP/PSCI 和 kpm packaging；可用 `make smoke-aarch64` 回归。
+- [x] 已接 platform profile、boot info、AP/PSCI 和 kpm packaging；可用 `make smoke-aarch64` 回归。
 

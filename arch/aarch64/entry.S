@@ -23,7 +23,7 @@
 kb_aarch64_image_header:
     b kb_aarch64_entry
     .word 0
-    .quad KB_LOAD_BASE - 0x40000000
+    .quad KB_IMAGE_TEXT_OFFSET
     .quad __kb_image_size
     .quad 0x0000000000000002 /* little-endian, 4 KiB granule */
     .quad 0

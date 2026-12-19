@@ -9,6 +9,7 @@
 #include "kb/config.h"
 #include "kb/debug.h"
 #include "kb/x86_64.h"
+#include "../../platform/common/platform.h"
 #include "internal.h"
 #include "multiboot.h"
 
@@ -121,8 +122,10 @@ static uint32_t copy_memory_map(const struct kb_multiboot_info *mb)
 
 static void init_boot_info(const struct kb_multiboot_info *mb)
 {
+    const struct kb_platform_desc *platform = kb_platform_desc();
     const char *loader = NULL;
     const char *cmdline = NULL;
+    uint32_t cpu_count;
 
     g_x86_64_boot_state.gdt = kb_x86_64_boot_gdt;
     g_x86_64_boot_state.pml4 = kb_x86_64_boot_pml4;
@@ -137,7 +140,10 @@ static void init_boot_info(const struct kb_multiboot_info *mb)
     g_boot_info.boot_protocol = KB_BOOT_PROTOCOL_MULTIBOOT1;
     g_boot_info.virt_mode = KB_VIRT_NONE;
     g_boot_info.boot_cpu_id = 0U;
-    g_boot_info.cpu_count = (uint32_t)KB_CONFIG_CPU_COUNT;
+    cpu_count = (platform != NULL) ? platform->cpu_count : 0U;
+    if (cpu_count == 0U || cpu_count > (uint32_t)KB_CONFIG_CPU_COUNT)
+        cpu_count = (uint32_t)KB_CONFIG_CPU_COUNT;
+    g_boot_info.cpu_count = cpu_count;
     if (g_boot_info.cpu_count > 1U)
         g_boot_info.features |= KB_FEATURE_SMP;
 
@@ -148,16 +154,21 @@ static void init_boot_info(const struct kb_multiboot_info *mb)
         mb->cmdline != 0U)
         cmdline = (const char *)phys_to_virt((uintptr_t)mb->cmdline);
 
-    g_boot_info.platform_name = "qemu-q35";
+    g_boot_info.platform_name =
+        (platform != NULL) ? platform->name : "qemu-q35";
     g_boot_info.bootloader_name = loader;
     g_boot_info.cmdline = cmdline;
     g_boot_info.memory_region_count = copy_memory_map(mb);
     g_boot_info.memory_regions = g_memory_regions;
 
-    for (uint32_t cpu = 0U; cpu < (uint32_t)KB_CONFIG_CPU_COUNT; cpu++) {
+    for (uint32_t cpu = 0U; cpu < cpu_count; cpu++) {
         g_cpus[cpu].id = cpu;
         g_cpus[cpu].flags = (cpu == 0U) ? KB_CPU_FLAG_BOOT : 0U;
-        g_cpus[cpu].hardware_id = (uint64_t)cpu;
+        g_cpus[cpu].hardware_id =
+            (platform != NULL)
+                ? (platform->cpu_hw_base +
+                   (uint64_t)cpu * platform->cpu_hw_stride)
+                : (uint64_t)cpu;
     }
     g_boot_info.cpus = g_cpus;
 

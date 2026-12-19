@@ -56,21 +56,23 @@ X86_64_INTERNAL_HEADERS := \
 	arch/x86_64/internal.h
 AARCH64_INTERNAL_HEADERS := \
 	arch/aarch64/internal.h
+PLATFORM_HEADERS := platform/common/platform.h
 ALL_HEADERS := $(KB_PUBLIC_HEADERS) $(X86_64_INTERNAL_HEADERS) \
-	$(AARCH64_INTERNAL_HEADERS)
+	$(AARCH64_INTERNAL_HEADERS) $(PLATFORM_HEADERS)
 
 X86_64_C := \
 	arch/x86_64/debug.c \
 	arch/x86_64/boot.c \
 	arch/x86_64/ap.c \
-	arch/x86_64/power.c
+	arch/x86_64/power.c \
+	platform/qemu-q35-x86_64/platform.c
 X86_64_ASM := \
 	arch/x86_64/entry.S \
 	arch/x86_64/ap_trampoline.S
 AARCH64_C := \
+	platform/qemu-virt-aarch64/platform.c \
 	arch/aarch64/debug.c \
 	arch/aarch64/boot.c \
-	arch/aarch64/fdt.c \
 	arch/aarch64/mmu.c \
 	arch/aarch64/psci.c \
 	arch/aarch64/ap.c \
@@ -118,6 +120,14 @@ $(BUILD_DIR)/obj/arch/aarch64/%.c.o: arch/aarch64/%.c $(AARCH64_CONFIG_STAMP) $(
 	$(AARCH64_CC) $(AARCH64_CFLAGS) -c $< -o $@
 
 $(BUILD_DIR)/obj/arch/aarch64/%.S.o: arch/aarch64/%.S $(AARCH64_CONFIG_STAMP) $(ALL_HEADERS)
+	@mkdir -p $(dir $@)
+	$(AARCH64_CC) $(AARCH64_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/obj/platform/qemu-q35-x86_64/%.c.o: platform/qemu-q35-x86_64/%.c $(X86_64_CONFIG_STAMP) $(ALL_HEADERS)
+	@mkdir -p $(dir $@)
+	$(CC) $(X86_64_CFLAGS) -c $< -o $@
+
+$(BUILD_DIR)/obj/platform/qemu-virt-aarch64/%.c.o: platform/qemu-virt-aarch64/%.c $(AARCH64_CONFIG_STAMP) $(ALL_HEADERS)
 	@mkdir -p $(dir $@)
 	$(AARCH64_CC) $(AARCH64_CFLAGS) -c $< -o $@
 

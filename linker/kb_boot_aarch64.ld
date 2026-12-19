@@ -15,9 +15,22 @@
  *   _ebss         VMA end of BSS (used for the Image header image_size)
  *   __bss_start/__bss_end VMA bounds cleared by the AArch64 entry code
  *
+ * Optional input symbols (platform/target supplied; QEMU defaults shown):
+ *   KB_PHYS_MAP_BASE  0x40000000  base of the initial physical map
+ *   KB_PHYS_MAP_END   0x80000000  end of the initial physical map
+ *   KB_IMAGE_TEXT_OFFSET
+ *                      derived as KB_LOAD_BASE & 0x1FFFFF unless overridden
+ *
+ * New platforms such as RK3588 must pass KB_PHYS_MAP_BASE/END matching their
+ * platform profile; the fragment no longer assumes the QEMU virt RAM range.
+ *
  * The payload remains responsible for its own output sections. When
  * KB_VMA_OFFSET != 0, high sections must use AT(ADDR(section) - KB_VMA_OFFSET).
  */
+
+PROVIDE(KB_PHYS_MAP_BASE = 0x40000000);
+PROVIDE(KB_PHYS_MAP_END = 0x80000000);
+PROVIDE(KB_IMAGE_TEXT_OFFSET = (KB_LOAD_BASE & 0x1FFFFF));
 
 /* Symbols consumed by entry.S / boot.c / ap.c. */
 __kb_vma_offset = KB_VMA_OFFSET;
@@ -71,20 +84,24 @@ ASSERT(ADDR(.kb.boot.data) - KB_VMA_OFFSET == LOADADDR(.kb.boot.data),
 /* 4 KiB granule, 48-bit VA domain. */
 ASSERT((KB_VMA_OFFSET & 0x1FFFFF) == 0,
        "kb: KB_VMA_OFFSET must be 2 MiB aligned")
+ASSERT(KB_PHYS_MAP_END > KB_PHYS_MAP_BASE,
+       "kb: KB_PHYS_MAP_END must be greater than KB_PHYS_MAP_BASE")
 ASSERT(KB_VMA_OFFSET == 0 ||
            (KB_VMA_OFFSET >= 0xffff000000000000 &&
-            ((KB_VMA_OFFSET & 0x7FFFFFFFFF) + 0x80000000 <= 0x8000000000)),
-       "kb: high VMA offset must be a valid TTBR1 48-bit address whose 2 GiB direct map stays in one L0 region")
+            ((KB_VMA_OFFSET & 0x7FFFFFFFFF) + KB_PHYS_MAP_END <= 0x8000000000)),
+       "kb: high VMA offset must be a valid TTBR1 48-bit address whose initial physical map stays in one L0 region")
 
-/* The initial map covers physical 0..2 GiB with Device 0..1 GiB and Normal 1..2 GiB. */
+/* The initial physical map is supplied by the platform/target. */
 ASSERT((KB_LOAD_BASE & 0xFFF) == 0,
        "kb: KB_LOAD_BASE must be 4 KiB aligned")
-ASSERT(KB_LOAD_BASE >= 0x40000000 && KB_LOAD_BASE < 0x80000000,
-       "kb: KB_LOAD_BASE must be inside QEMU virt RAM")
+ASSERT(KB_LOAD_BASE >= KB_PHYS_MAP_BASE,
+       "kb: KB_LOAD_BASE must be inside KB_PHYS_MAP_BASE..KB_PHYS_MAP_END")
+ASSERT(KB_LOAD_BASE < KB_PHYS_MAP_END,
+       "kb: KB_LOAD_BASE must be inside KB_PHYS_MAP_BASE..KB_PHYS_MAP_END")
 ASSERT((_skernel - KB_VMA_OFFSET) == KB_LOAD_BASE,
        "kb: physical image start must equal KB_LOAD_BASE")
-ASSERT((_ebss - KB_VMA_OFFSET) <= 0x80000000,
-       "kb: image and BSS must fit in the initial physical 2 GiB map")
+ASSERT((_ebss - KB_VMA_OFFSET) <= KB_PHYS_MAP_END,
+       "kb: image and BSS must fit in the initial physical map")
 ASSERT((_ebss - KB_VMA_OFFSET) > KB_LOAD_BASE,
        "kb: image size must be positive")
 

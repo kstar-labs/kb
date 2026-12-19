@@ -1,44 +1,35 @@
 /*
  * kb AArch64 初始页表与 MMU 切换。
  *
- * 第一版只服务 QEMU virt 的 4 KiB granule / 48-bit VA：
- *   - TTBR0：低地址恒等映射
- *       0x00000000 .. 0x40000000  Device-nGnRnE
- *       0x40000000 .. 0x80000000  Normal write-back
- *   - TTBR1（仅 KB_VMA_OFFSET != 0）：把同样物理范围映射到
- *       [KB_VMA_OFFSET, KB_VMA_OFFSET + 2 GiB)
+ * 页表内容由 platform profile 提供：normal_regions / device_regions 给出
+ * 早期必须映射的物理窗口。第一版使用 4 KiB granule / 48-bit VA，并用
+ * L2 的 2 MiB block descriptor 覆盖区域；同一份物理窗口同时建立低地址
+ * 恒等映射和（KB_VMA_OFFSET != 0 时）TTBR1 高地址直接映射。
  *
- * 使用 L0 -> L1 -> L2 的 2 MiB block descriptor，因此 KB_VMA_OFFSET 只需
- * 2 MiB 对齐；非 1 GiB 对齐时会跨 3 个 L1/L2 窗口。
- *
- * 这些函数在 MMU 打开前以物理地址执行。C 代码通过 PC 相对寻址访问 BSS
- * 中的页表数组，此时得到的数组地址就是物理地址；函数内不做任何全局
- * 绝对符号访问。打开 MMU 后函数仍从低地址恒等映射继续执行并返回。
+ * 这些函数在 MMU 打开前以物理地址执行。平台描述符中的指针字段在链接时
+ * 是高地址 VMA，因此建表前会按 vma_offset 转成物理地址。
  */
 
 #include "kb/config.h"
 #include "kb/kb.h"
 #include "internal.h"
+#include "../../platform/common/platform.h"
 
 #define KB_AARCH64_TABLE_ENTRIES 512U
 #define KB_AARCH64_BLOCK_SIZE    0x00200000ULL
-#define KB_AARCH64_RAM_BASE      0x40000000ULL
+#define KB_AARCH64_L0_SHIFT      39U
+#define KB_AARCH64_L1_SHIFT      30U
+#define KB_AARCH64_L2_SHIFT      21U
 
 /* 页表必须 4 KiB 对齐。 */
 uint64_t kb_aarch64_ttbr0_root[KB_AARCH64_TABLE_ENTRIES] ALIGNED(4096);
 uint64_t kb_aarch64_ttbr0_l1[KB_AARCH64_TABLE_ENTRIES] ALIGNED(4096);
-uint64_t kb_aarch64_ttbr0_l2_device[KB_AARCH64_TABLE_ENTRIES] ALIGNED(4096);
-uint64_t kb_aarch64_ttbr0_l2_normal[KB_AARCH64_TABLE_ENTRIES] ALIGNED(4096);
-
 uint64_t kb_aarch64_ttbr1_root[KB_AARCH64_TABLE_ENTRIES] ALIGNED(4096);
 uint64_t kb_aarch64_ttbr1_l1[KB_AARCH64_TABLE_ENTRIES] ALIGNED(4096);
-uint64_t kb_aarch64_ttbr1_l2_0[KB_AARCH64_TABLE_ENTRIES] ALIGNED(4096);
-uint64_t kb_aarch64_ttbr1_l2_1[KB_AARCH64_TABLE_ENTRIES] ALIGNED(4096);
-uint64_t kb_aarch64_ttbr1_l2_2[KB_AARCH64_TABLE_ENTRIES] ALIGNED(4096);
+uint64_t kb_aarch64_l2_pool[KB_AARCH64_MMU_MAX_L2_TABLES]
+                           [KB_AARCH64_TABLE_ENTRIES] ALIGNED(4096);
 
 STATIC_ASSERT(sizeof(kb_aarch64_ttbr0_root) == 4096U, "AArch64 L0 size");
-STATIC_ASSERT(sizeof(kb_aarch64_ttbr0_l2_device) == 4096U,
-              "AArch64 L2 size");
 
 #define KB_DESC_VALID       (1ULL << 0)
 #define KB_DESC_TABLE       (1ULL << 1)
@@ -48,6 +39,16 @@ STATIC_ASSERT(sizeof(kb_aarch64_ttbr0_l2_device) == 4096U,
 #define KB_DESC_AF          (1ULL << 10)
 #define KB_DESC_PXN         (1ULL << 53)
 #define KB_DESC_UXN         (1ULL << 54)
+
+struct kb_mmu_l2_slot {
+    uint64_t *table;
+    uint32_t l1_index;
+    uint8_t high;
+    uint8_t used;
+};
+
+static struct kb_mmu_l2_slot g_l2_slots[KB_AARCH64_MMU_MAX_L2_TABLES];
+static uint32_t g_l2_slot_count;
 
 static uint64_t table_descriptor(const void *table)
 {
@@ -72,85 +73,126 @@ static void zero_table(uint64_t *table)
         table[i] = 0U;
 }
 
-static void build_low_tables(void)
+static uint64_t *get_l2_table(bool high, uint32_t l1_index)
 {
-    zero_table(kb_aarch64_ttbr0_root);
-    zero_table(kb_aarch64_ttbr0_l1);
-    zero_table(kb_aarch64_ttbr0_l2_device);
-    zero_table(kb_aarch64_ttbr0_l2_normal);
-
-    kb_aarch64_ttbr0_root[0] = table_descriptor(kb_aarch64_ttbr0_l1);
-    kb_aarch64_ttbr0_l1[0] = table_descriptor(kb_aarch64_ttbr0_l2_device);
-    kb_aarch64_ttbr0_l1[1] = table_descriptor(kb_aarch64_ttbr0_l2_normal);
-
-    for (uint32_t i = 0U; i < KB_AARCH64_TABLE_ENTRIES; i++) {
-        uint64_t offset = (uint64_t)i * KB_AARCH64_BLOCK_SIZE;
-
-        kb_aarch64_ttbr0_l2_device[i] = device_block(offset);
-        kb_aarch64_ttbr0_l2_normal[i] =
-            normal_block(KB_AARCH64_RAM_BASE + offset);
+    for (uint32_t i = 0U; i < g_l2_slot_count; i++) {
+        if (g_l2_slots[i].used != 0U && g_l2_slots[i].high == (uint8_t)high &&
+            g_l2_slots[i].l1_index == l1_index)
+            return g_l2_slots[i].table;
     }
+    if (g_l2_slot_count >= KB_AARCH64_MMU_MAX_L2_TABLES)
+        return NULL;
+
+    uint64_t *table = kb_aarch64_l2_pool[g_l2_slot_count];
+    zero_table(table);
+    g_l2_slots[g_l2_slot_count].table = table;
+    g_l2_slots[g_l2_slot_count].l1_index = l1_index;
+    g_l2_slots[g_l2_slot_count].high = (uint8_t)high;
+    g_l2_slots[g_l2_slot_count].used = 1U;
+    g_l2_slot_count++;
+
+    if (high)
+        kb_aarch64_ttbr1_l1[l1_index] = table_descriptor(table);
+    else
+        kb_aarch64_ttbr0_l1[l1_index] = table_descriptor(table);
+    return table;
 }
 
-static void build_high_tables(uint64_t vma_offset)
+static bool map_region(const struct kb_phys_region *region, bool device,
+                       bool high, uint64_t vma_offset, uint32_t high_l0_index)
 {
-    uint32_t l0_index = (uint32_t)((vma_offset >> 39) & 0x1FFULL);
-    uint32_t l1_index = (uint32_t)((vma_offset >> 30) & 0x1FFULL);
-    uint32_t l2_index = (uint32_t)((vma_offset >> 21) & 0x1FFULL);
+    uint64_t start;
+    uint64_t end;
 
+    if (region->size == 0U)
+        return true;
+    if (region->base > ~0ULL - region->size)
+        return false;
+
+    start = region->base & ~(KB_AARCH64_BLOCK_SIZE - 1U);
+    end = region->base + region->size;
+    if (end > ~0ULL - (KB_AARCH64_BLOCK_SIZE - 1U))
+        return false;
+    end = (end + KB_AARCH64_BLOCK_SIZE - 1U) &
+          ~(KB_AARCH64_BLOCK_SIZE - 1U);
+    if (end <= start)
+        return false;
+
+    for (uint64_t physical = start; physical < end;
+         physical += KB_AARCH64_BLOCK_SIZE) {
+        uint64_t address = high ? physical + vma_offset : physical;
+        uint32_t l0_index;
+        uint32_t l1_index;
+        uint32_t l2_index;
+        uint64_t *table;
+
+        if (high && address < physical)
+            return false;
+        l0_index = (uint32_t)((address >> KB_AARCH64_L0_SHIFT) & 0x1FFULL);
+        if (high) {
+            if (l0_index != high_l0_index)
+                return false;
+        } else if (l0_index != 0U) {
+            return false;
+        }
+
+        l1_index = (uint32_t)((address >> KB_AARCH64_L1_SHIFT) & 0x1FFULL);
+        l2_index = (uint32_t)((address >> KB_AARCH64_L2_SHIFT) & 0x1FFULL);
+        table = get_l2_table(high, l1_index);
+        if (table == NULL)
+            return false;
+        table[l2_index] = device ? device_block(physical)
+                                 : normal_block(physical);
+    }
+    return true;
+}
+
+static bool map_region_set(const struct kb_phys_region *regions,
+                           uint32_t count, bool device, uint64_t vma_offset,
+                           uint32_t high_l0_index)
+{
+    for (uint32_t i = 0U; i < count; i++) {
+        if (!map_region(&regions[i], device, false, vma_offset,
+                        high_l0_index))
+            return false;
+        if (vma_offset != 0U &&
+            !map_region(&regions[i], device, true, vma_offset,
+                        high_l0_index))
+            return false;
+    }
+    return true;
+}
+
+static bool build_tables(uint64_t vma_offset)
+{
+    const struct kb_platform_desc *source = kb_platform_desc();
+    uint32_t high_l0_index = (uint32_t)((vma_offset >> KB_AARCH64_L0_SHIFT) &
+                                        0x1FFULL);
+
+    if (source == NULL)
+        return false;
+
+    zero_table(kb_aarch64_ttbr0_root);
+    zero_table(kb_aarch64_ttbr0_l1);
     zero_table(kb_aarch64_ttbr1_root);
     zero_table(kb_aarch64_ttbr1_l1);
-    zero_table(kb_aarch64_ttbr1_l2_0);
-    zero_table(kb_aarch64_ttbr1_l2_1);
-    zero_table(kb_aarch64_ttbr1_l2_2);
+    g_l2_slot_count = 0U;
 
-    kb_aarch64_ttbr1_root[l0_index] = table_descriptor(kb_aarch64_ttbr1_l1);
+    kb_aarch64_ttbr0_root[0] = table_descriptor(kb_aarch64_ttbr0_l1);
+    if (vma_offset != 0U)
+        kb_aarch64_ttbr1_root[high_l0_index] =
+            table_descriptor(kb_aarch64_ttbr1_l1);
 
-    if (l2_index == 0U) {
-        kb_aarch64_ttbr1_l1[l1_index] =
-            table_descriptor(kb_aarch64_ttbr1_l2_0);
-        kb_aarch64_ttbr1_l1[(l1_index + 1U) & 0x1FFU] =
-            table_descriptor(kb_aarch64_ttbr1_l2_1);
+    /* 先 Normal 后 Device：若平台窗口在 2 MiB 边界上有意重叠，Device 优先。 */
+    if (!map_region_set(source->normal_regions, source->normal_region_count,
+                        false, vma_offset, high_l0_index))
+        return false;
+    if (!map_region_set(source->device_regions, source->device_region_count,
+                        true, vma_offset, high_l0_index))
+        return false;
 
-        for (uint32_t i = 0U; i < KB_AARCH64_TABLE_ENTRIES; i++) {
-            uint64_t offset = (uint64_t)i * KB_AARCH64_BLOCK_SIZE;
-
-            kb_aarch64_ttbr1_l2_0[i] = device_block(offset);
-            kb_aarch64_ttbr1_l2_1[i] =
-                normal_block(KB_AARCH64_RAM_BASE + offset);
-        }
-        return;
-    }
-
-    kb_aarch64_ttbr1_l1[l1_index] = table_descriptor(kb_aarch64_ttbr1_l2_0);
-    kb_aarch64_ttbr1_l1[(l1_index + 1U) & 0x1FFU] =
-        table_descriptor(kb_aarch64_ttbr1_l2_1);
-    kb_aarch64_ttbr1_l1[(l1_index + 2U) & 0x1FFU] =
-        table_descriptor(kb_aarch64_ttbr1_l2_2);
-
-    for (uint32_t i = l2_index; i < KB_AARCH64_TABLE_ENTRIES; i++) {
-        kb_aarch64_ttbr1_l2_0[i] =
-            device_block((uint64_t)(i - l2_index) * KB_AARCH64_BLOCK_SIZE);
-    }
-
-    for (uint32_t i = 0U; i < l2_index; i++) {
-        kb_aarch64_ttbr1_l2_1[i] =
-            device_block((uint64_t)(KB_AARCH64_TABLE_ENTRIES - l2_index + i) *
-                         KB_AARCH64_BLOCK_SIZE);
-    }
-
-    for (uint32_t i = l2_index; i < KB_AARCH64_TABLE_ENTRIES; i++) {
-        kb_aarch64_ttbr1_l2_1[i] =
-            normal_block(KB_AARCH64_RAM_BASE +
-                         (uint64_t)(i - l2_index) * KB_AARCH64_BLOCK_SIZE);
-    }
-
-    for (uint32_t i = 0U; i < l2_index; i++) {
-        kb_aarch64_ttbr1_l2_2[i] =
-            normal_block(KB_AARCH64_RAM_BASE +
-                         (uint64_t)(KB_AARCH64_TABLE_ENTRIES - l2_index + i) *
-                             KB_AARCH64_BLOCK_SIZE);
-    }
+    return (source->normal_region_count != 0U ||
+            source->device_region_count != 0U);
 }
 
 static void load_translation_registers(uint64_t vma_offset)
@@ -204,9 +246,11 @@ static void enable_translation(void)
 
 void kb_aarch64_mmu_init_primary(uint64_t vma_offset)
 {
-    build_low_tables();
-    if (vma_offset != 0U)
-        build_high_tables(vma_offset);
+    if (!build_tables(vma_offset)) {
+        /* 建表失败：停机，避免跳到半成品映射的高地址。 */
+        for (;;)
+            __asm__ volatile("wfe");
+    }
 
     __asm__ volatile("dsb ishst" ::: "memory");
     load_translation_registers(vma_offset);

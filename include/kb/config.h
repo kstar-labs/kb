@@ -25,6 +25,45 @@
 #error "KB_CONFIG_CPU_COUNT must be at least 1"
 #endif
 
+/*
+ * 平台选择。
+ *
+ * kb 采用 platform-first 结构：板级/SoC 的早期资源（内存窗口、CPU 列表、
+ * 调试串口、PSCI/GIC 策略等）放在 platform/<name>/ 中，架构通用实现放在
+ * arch/<arch>/ 中。运行时不解析 DTS；DTS 由开发者/工具阅读后填写到平台
+ * profile。未显式指定时按架构选择默认的 QEMU 平台。
+ */
+#define KB_PLATFORM_AUTO             0U
+#define KB_PLATFORM_QEMU_Q35_X86_64  1U
+#define KB_PLATFORM_QEMU_VIRT_AARCH64 2U
+#define KB_PLATFORM_RK3588_AARCH64   3U
+
+#ifndef KB_CONFIG_PLATFORM
+#define KB_CONFIG_PLATFORM KB_PLATFORM_AUTO
+#endif
+
+#if KB_CONFIG_PLATFORM == KB_PLATFORM_AUTO
+#if defined(__aarch64__)
+#undef KB_CONFIG_PLATFORM
+#define KB_CONFIG_PLATFORM KB_PLATFORM_QEMU_VIRT_AARCH64
+#elif defined(__x86_64__)
+#undef KB_CONFIG_PLATFORM
+#define KB_CONFIG_PLATFORM KB_PLATFORM_QEMU_Q35_X86_64
+#endif
+#endif
+
+/*
+ * 平台 profile 使用的默认单一 RAM 区域；平台文件可覆盖或提供多段映射。
+ * QEMU virt 默认 0x40000000 + 256 MiB。
+ */
+#ifndef KB_CONFIG_PLATFORM_RAM_BASE
+#define KB_CONFIG_PLATFORM_RAM_BASE 0x40000000ULL
+#endif
+
+#ifndef KB_CONFIG_PLATFORM_RAM_SIZE
+#define KB_CONFIG_PLATFORM_RAM_SIZE 0x10000000ULL
+#endif
+
 #ifndef KB_CONFIG_MAX_MEMORY_REGIONS
 #define KB_CONFIG_MAX_MEMORY_REGIONS 32U
 #endif

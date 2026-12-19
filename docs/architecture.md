@@ -64,10 +64,14 @@ boot info 中 `virt_mode` 固定为 `KB_VIRT_NONE`。
 kboot-lab/
 ├── include/kb/
 │   ├── kb.h          # 通用 API、boot info、CPU info、feature/virt 枚举
-│   ├── config.h      # KB_CONFIG_DEBUG、CPU_COUNT、AArch64 配置等
+│   ├── config.h      # KB_CONFIG_DEBUG、CPU_COUNT、平台/ AArch64 配置等
 │   ├── debug.h       # 早期调试输出接口
 │   ├── x86_64.h      # x86_64 初始 GDT/页表/引导栈等架构资源
 │   └── aarch64.h     # AArch64 PSCI method、arch_state
+├── platform/
+│   ├── common/platform.h     # 平台描述符、内存窗口、console/PSCI 类型
+│   ├── qemu-virt-aarch64/platform.c
+│   └── qemu-q35-x86_64/platform.c
 ├── arch/x86_64/
 │   ├── entry.S       # Multiboot1 入口，32→64 位，BSS 清零，调用 C 侧 bootstrap
 │   ├── boot.c        # Multiboot 校验、boot info 构造、payload handoff
@@ -81,9 +85,8 @@ kboot-lab/
 ├── arch/aarch64/
 │   ├── entry.S       # ARM64 Image header、EL 选择、栈/BSS、MMU 切换、AP 入口
 │   ├── vectors.S     # EL1/EL2 向量表、EL2 SMC PSCI proxy
-│   ├── boot.c        # EL1/EL2/VHE 初始化、FDT boot info、handoff
-│   ├── fdt.c         # 最小 FDT 解析（memory/cpus/chosen/psci）
-│   ├── mmu.c         # 初始 4 KiB granule 页表、low/high VMA
+│   ├── boot.c        # EL1/EL2/VHE 初始化、platform boot info、handoff
+│   ├── mmu.c         # 按平台窗口构建初始 4 KiB granule 页表、low/high VMA
 │   ├── psci.c        # PSCI HVC/SMC 调用
 │   ├── ap.c          # PSCI CPU_ON、mailbox、AP C 入口
 │   ├── debug.c       # PL011 早期调试
@@ -205,7 +208,7 @@ struct kb_boot_info {
   base/size + `KB_MEMORY_*` 类型。数组由 kb 复制，不是指向固件的原始数组。
   kb 不负责从 usable 区域中扣除 payload 镜像、boot info 所在页或模块内存；
   payload 必须自行保留这些区域。
-- `fdt` / `fdt_size`：AArch64/RISC-V 的原始 FDT 指针；x86_64 当前为 NULL。
+- `fdt` / `fdt_size`：AArch64 透传 firmware 传入的原始 FDT 指针（`fdt_size` 当前为 0，表示 kb 未解析）；x86_64 当前为 NULL。
 - `acpi_rsdp`：预留给 ACPI；x86_64 原型当前不扫描 ACPI，为 NULL。
 - `firmware_data` / `firmware_data_size`：交给平台的原始 firmware 快照指针。
   x86_64 目前是 Multiboot info 本身的 VMA 别名，payload 可以读取 kb 未消费的
@@ -256,16 +259,16 @@ AArch64 的平台信息来自 QEMU 传入的 DTB：
 
 | 信息 | AArch64 当前来源 |
 |---|---|
-| memory map | FDT `/memory` 的 `reg` |
-| bootloader name / cmdline | `/chosen/bootargs`（bootloader name 当前为 NULL） |
-| CPU 数量 / 硬件 ID | FDT `/cpus` 下 `cpu`/`cpu@N` 节点的 `reg`（MPIDR） |
-| platform_name | 静态 `"qemu-virt"` |
-| PSCI conduit | `/psci/method`，缺失时按 EL fallback |
-| firmware raw data | 原始 FDT 的 VMA 别名 |
+| memory map | `platform/qemu-virt-aarch64` 的静态 profile（RAM base/size 可由配置覆盖） |
+| bootloader name / cmdline | platform profile 字段（QEMU 当前均为 NULL） |
+| CPU 数量 / 硬件 ID | platform profile 的 `cpu_count` + `cpu_hw_base/cpu_hw_stride` |
+| platform_name | platform profile 的 `name`（当前 `"qemu-virt"`） |
+| PSCI conduit | platform profile 的 `psci_policy`（QEMU 为 AUTO，按 EL fallback） |
+| firmware raw data | `x0` 传入的 DTB 的 VMA 别名（`fdt_size` 为 0） |
 | ACPI | 当前为 NULL |
 
-ACPI MADT 尚未接入；x86_64 仍使用静态 CPU profile。AArch64 的 FDT 解析是最小
-子集，不处理 `/reserved-memory`、initrd、CPU `status=disabled` 等字段。
+kb 不解析 DTS；平台信息由开发者或工具阅读 DTS 后填写到 platform profile。
+x86_64 仍使用 Multiboot memory map 与 `platform/qemu-q35-x86_64`。
 
 ## 4. x86_64 / QEMU q35 / Multiboot1
 
@@ -432,12 +435,14 @@ x86_64 内部流程：
 - **PSCI proxy**：EL2->EL1 模式下设置 `HCR_EL2.TSC`，EL1 的 SMC trap 到
   EL2，由 `vectors.S` 转发给 QEMU PSCI，再写回结果。`KB_CONFIG_AARCH64_EL2_PSCI_PROXY=0`
   可关闭；关闭后 PSCI method 标记为 NONE。
-- **FDT**：只解析 `/memory`、`/cpus`（CPU 节点 `reg`）、`/chosen/bootargs`、
-  `/psci`（method 及可选 function ID 属性）以及根节点 `model`/`compatible`。每项解析前校验 FDT header 和
-  block 范围。
+- **平台信息**：kb 运行时不解析 DTS。`platform/<name>/platform.c` 提供内存窗口、
+  CPU 数量/MPIDR base+stride、调试串口、PSCI/GIC 策略和 `platform_name`；DTS
+  由开发者/工具阅读后填入 profile。`x0` 传入的 DTB 仅作为原始指针透传到
+  boot info 的 `fdt`/`firmware_data`（`fdt_size` 为 0）。
 - **PSCI**：`CPU_ON`、`SYSTEM_OFF`、`SYSTEM_RESET`，以及 VERSION 的标准
-  function ID；conduit 来自 FDT，缺失时 EL2 默认 SMC、EL1 默认 HVC。无 PSCI 时
-  AP 启动返回不支持，关机/复位退化为 `wfe`。
+  function ID；conduit 来自 platform profile 的 `psci_policy`（`AUTO` 时 EL2
+  默认 SMC、EL1 默认 HVC）。无 PSCI 时 AP 启动返回不支持，关机/复位退化为
+  `wfe`。
 - **多核**：`kb_cpu_start()` 用 PSCI `CPU_ON` 启动 AP，context_id 是 mailbox
   物理地址；AP 入口按自己的 `CurrentEL` 处理 EL1/EL2/VHE，再切到调用方栈执行
   `entry(cpu_id, arg)`。mailbox 单槽，一次启动一个 AP。
@@ -483,10 +488,10 @@ x86_64 内部流程：
    “需要哪些字段”收敛清楚，再把结果填入 `kb_boot_info`，不要把 DTS 解析与
    最早期汇编入口耦合。
 
-因此，x86_64 使用 “Multiboot memory map + 编译期 QEMU profile”；
-AArch64 使用 “FDT 透传 + `/memory`、`/cpus`、`/chosen`、`/psci` 的最小解析”；
-RISC-V 仍保留 “FDT 透传 + 目标 profile/按需小解析” 的过渡方案。最小解析器
-位于 `arch/aarch64/fdt.c`，没有引入通用 DTS 解析器依赖。
+因此当前决策进一步收紧为：**kb 运行时不解析 DTS**。平台资源由
+`platform/<name>/platform.c` 静态描述，DTS 只作为开发者/工具填写 profile 的参考；
+boot info 仍保留 `fdt` 原始指针和 `KB_FEATURE_FDT`，payload 需要时可以自行解析。
+x86_64 继续使用 Multiboot memory map；AArch64/RISC-V 使用静态 platform profile。
 
 ## 8. 接口约定
 
@@ -498,7 +503,9 @@ RISC-V 仍保留 “FDT 透传 + 目标 profile/按需小解析” 的过渡方�
 | `kb_system_reset()` | 复位系统；不返回 |
 | `kb_debug_putc/puts/hex64()` | 早期调试输出；`KB_CONFIG_DEBUG=0` 时为空操作 |
 | `KB_CONFIG_DEBUG` | 编译期调试开关；当前 target 的示例是 1 |
-| `KB_CONFIG_CPU_COUNT` | x86_64 CPU profile 数量；AArch64 默认 CPU/栈数组容量 |
+| `KB_CONFIG_PLATFORM` | 选择 platform profile；默认按架构选 QEMU 平台 |
+| `KB_CONFIG_CPU_COUNT` | 平台 CPU 数量/profile；AArch64 默认 CPU/栈数组容量 |
+| `platform/<name>/platform.c` | 平台静态 profile：内存窗口、CPU、UART、PSCI/GIC |
 | `KB_CONFIG_AARCH64_VHE` | AArch64 是否在 EL2 + VH=1 时启用 VHE（默认 0） |
 | `KB_CONFIG_AARCH64_EL2_PSCI_PROXY` | EL2->EL1 是否安装 SMC PSCI proxy（默认 1） |
 | `KB_CONFIG_AARCH64_GICV3` | 从 EL2 启动时是否设置 ICC_SRE_EL2.Enable（默认 0） |
@@ -506,6 +513,8 @@ RISC-V 仍保留 “FDT 透传 + 目标 profile/按需小解析” 的过渡方�
 | `KB_VMA_OFFSET` | payload 链接器/目标配置提供的 VA - PA 偏移 |
 | `kb_boot.ld` | x86_64 boot linker fragment；定义物理别名和地址约束断言 |
 | `kb_boot_aarch64.ld` | AArch64 boot linker fragment；Image header/物理别名/范围断言 |
+| `KB_PHYS_MAP_BASE/END` | target 提供的 AArch64 初始物理映射范围；QEMU 默认 `0x40000000..0x80000000` |
+| `KB_IMAGE_TEXT_OFFSET` | 可选覆盖 Image header 的 `text_offset`（默认 `KB_LOAD_BASE & 0x1FFFFF`） |
 
 通用 API 名称跨架构保持不变；平台差异放入 `arch_state`、`features`、
 `virt_mode` 和对应架构实现中。
@@ -533,8 +542,9 @@ payload/test runner。仓库的 Makefile 编译模块，并生成/编译单头�
 ### 9.2 后续顺序
 
 1. QEMU RISC-V 64：OpenSBI 后 S-mode 入口、SBI HSM/SRST、FDT 透传、调试输出；
-2. AArch64 真实板卡/EL3/扩展 FDT（reserved-memory、initrd、disabled CPU）；
-3. 运行期 CPU/memory 发现：ACPI MADT（x86_64）或更完整 FDT provider；
+2. AArch64 真实板卡：新增 `platform/rk3588-aarch64` 等静态 profile，并泛化
+   linker/初始映射约束到非 QEMU 物理布局；
+3. 运行期 CPU/memory 发现：ACPI MADT（x86_64）；AArch64 初期坚持静态 profile；
 4. 自动化 reset 测试与把 AArch64 smoke 矩阵纳入更大回归。
 
 ## 10. 术语

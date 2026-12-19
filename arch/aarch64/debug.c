@@ -1,14 +1,15 @@
 /*
- * AArch64 QEMU virt PL011 早期调试后端。
+ * AArch64 早期调试输出。
  *
- * 这个后端不依赖 payload 的 console 或中断；串口基址由
- * KB_CONFIG_AARCH64_DEBUG_UART_BASE 指定，默认 QEMU virt 的 0x09000000。
- * 在 MMU 打开前后都使用物理基址（低地址恒等映射始终存在）。
+ * 具体串口由 platform profile 选择：QEMU virt 使用 PL011，RK3588 等
+ * DesignWare UART 平台使用 8250/DW8250 兼容后端。kb 不解析 DTS，
+ * console kind/基址/reg-shift 都来自 platform descriptor。
  */
 
 #include "kb/config.h"
 #include "kb/debug.h"
 #include "internal.h"
+#include "../../platform/common/platform.h"
 
 #if KB_CONFIG_DEBUG
 
@@ -20,22 +21,49 @@
 #define KB_PL011_ICR   0x44U
 
 #define KB_PL011_FR_TXFF (1U << 5)
-#define KB_PL011_FR_BUSY (1U << 3)
+
+#define KB_UART8250_RBR 0U
+#define KB_UART8250_IER 1U
+#define KB_UART8250_FCR 2U
+#define KB_UART8250_LCR 3U
+#define KB_UART8250_LSR 5U
+#define KB_UART8250_LSR_THRE (1U << 5)
 
 static volatile uint32_t *kb_pl011_reg(uint32_t offset)
 {
-    return (volatile uint32_t *)(uintptr_t)(KB_CONFIG_AARCH64_DEBUG_UART_BASE +
-                                           offset);
+    const struct kb_platform_desc *platform = kb_platform_desc();
+
+    return (volatile uint32_t *)(uintptr_t)(platform->console_base + offset);
+}
+
+static volatile uint8_t *kb_8250_reg(uint32_t offset)
+{
+    const struct kb_platform_desc *platform = kb_platform_desc();
+    uint32_t shift = platform->console_reg_shift;
+
+    if (shift > 4U)
+        shift = 4U;
+    return (volatile uint8_t *)(uintptr_t)(platform->console_base +
+                                           ((uintptr_t)offset << shift));
 }
 
 void kb_aarch64_debug_init(void)
 {
-    *kb_pl011_reg(KB_PL011_CR) = 0U;
-    *kb_pl011_reg(KB_PL011_IMSC) = 0U;
-    *kb_pl011_reg(KB_PL011_ICR) = 0x7FFU;
-    *kb_pl011_reg(KB_PL011_LCR_H) = 0x70U; /* 8N1, FIFO enabled */
-    (void)*kb_pl011_reg(KB_PL011_FR);
-    *kb_pl011_reg(KB_PL011_CR) = 0x301U; /* UARTEN | TXE | RXE */
+    const struct kb_platform_desc *platform = kb_platform_desc();
+
+    if (platform->console_kind == KB_PLATFORM_CONSOLE_PL011) {
+        *kb_pl011_reg(KB_PL011_CR) = 0U;
+        *kb_pl011_reg(KB_PL011_IMSC) = 0U;
+        *kb_pl011_reg(KB_PL011_ICR) = 0x7FFU;
+        *kb_pl011_reg(KB_PL011_LCR_H) = 0x70U; /* 8N1, FIFO enabled */
+        (void)*kb_pl011_reg(KB_PL011_FR);
+        *kb_pl011_reg(KB_PL011_CR) = 0x301U; /* UARTEN | TXE | RXE */
+    } else if (platform->console_kind == KB_PLATFORM_CONSOLE_8250) {
+        *kb_8250_reg(KB_UART8250_IER) = 0U;
+        *kb_8250_reg(KB_UART8250_LCR) = 0x03U; /* 8N1, DLAB off */
+        *kb_8250_reg(KB_UART8250_FCR) = 0x07U; /* FIFO enable/clear */
+        (void)*kb_8250_reg(KB_UART8250_LSR);
+    }
 }
 
 static void kb_pl011_wait_tx(void)
@@ -53,11 +81,33 @@ static void kb_pl011_put_raw(char c)
     *kb_pl011_reg(KB_PL011_DR) = (uint32_t)(uint8_t)c;
 }
 
+static void kb_8250_wait_tx(void)
+{
+    for (uint32_t spin = 0U; spin < 1000000U; spin++) {
+        if ((*kb_8250_reg(KB_UART8250_LSR) & KB_UART8250_LSR_THRE) != 0U)
+            break;
+    }
+}
+
+static void kb_8250_put_raw(char c)
+{
+    kb_8250_wait_tx();
+    *kb_8250_reg(KB_UART8250_RBR) = (uint8_t)c;
+}
+
 void kb_debug_putc(char c)
 {
-    if (c == '\n')
-        kb_pl011_put_raw('\r');
-    kb_pl011_put_raw(c);
+    const struct kb_platform_desc *platform = kb_platform_desc();
+
+    if (platform->console_kind == KB_PLATFORM_CONSOLE_PL011) {
+        if (c == '\n')
+            kb_pl011_put_raw('\r');
+        kb_pl011_put_raw(c);
+    } else if (platform->console_kind == KB_PLATFORM_CONSOLE_8250) {
+        if (c == '\n')
+            kb_8250_put_raw('\r');
+        kb_8250_put_raw(c);
+    }
 }
 
 void kb_debug_puts(const char *s)

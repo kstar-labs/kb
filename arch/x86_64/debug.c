@@ -8,6 +8,7 @@
 #include "kb/config.h"
 #include "kb/debug.h"
 #include "internal.h"
+#include "../../platform/common/platform.h"
 #include "io.h"
 
 #if KB_CONFIG_DEBUG
@@ -26,11 +27,21 @@
 #define KB_COM1_LSR_THRE 0x20U
 
 
-static void kb_com1_wait_tx_empty(void)
+static uint16_t kb_com1_base(void)
+{
+    const struct kb_platform_desc *platform = kb_platform_desc();
+
+    if (platform == NULL ||
+        platform->console_kind != KB_PLATFORM_CONSOLE_COM1)
+        return 0U;
+    return (uint16_t)platform->console_base;
+}
+
+static void kb_com1_wait_tx_empty(uint16_t base)
 {
     /* 有界等待：调试串口缺失时也不能把启动本身挂死。 */
     for (uint32_t spin = 0U; spin < 1000000U; spin++) {
-        if ((kb_inb(KB_X86_64_COM1_BASE + KB_COM1_LSR) &
+        if ((kb_inb((uint16_t)(base + KB_COM1_LSR)) &
              KB_COM1_LSR_THRE) != 0U)
             break;
     }
@@ -38,19 +49,27 @@ static void kb_com1_wait_tx_empty(void)
 
 void kb_x86_64_debug_init(void)
 {
-    kb_outb(KB_X86_64_COM1_BASE + KB_COM1_IER, 0x00U);
-    kb_outb(KB_X86_64_COM1_BASE + KB_COM1_LCR, KB_COM1_LCR_DLAB);
-    kb_outb(KB_X86_64_COM1_BASE + 0U, 0x01U);
-    kb_outb(KB_X86_64_COM1_BASE + 1U, 0x00U);
-    kb_outb(KB_X86_64_COM1_BASE + KB_COM1_LCR, KB_COM1_LCR_8N1);
-    kb_outb(KB_X86_64_COM1_BASE + KB_COM1_FCR, KB_COM1_FCR_14);
-    kb_outb(KB_X86_64_COM1_BASE + KB_COM1_MCR, KB_COM1_MCR_OP);
+    uint16_t base = kb_com1_base();
+
+    if (base == 0U)
+        return;
+    kb_outb((uint16_t)(base + KB_COM1_IER), 0x00U);
+    kb_outb((uint16_t)(base + KB_COM1_LCR), KB_COM1_LCR_DLAB);
+    kb_outb((uint16_t)(base + 0U), 0x01U);
+    kb_outb((uint16_t)(base + 1U), 0x00U);
+    kb_outb((uint16_t)(base + KB_COM1_LCR), KB_COM1_LCR_8N1);
+    kb_outb((uint16_t)(base + KB_COM1_FCR), KB_COM1_FCR_14);
+    kb_outb((uint16_t)(base + KB_COM1_MCR), KB_COM1_MCR_OP);
 }
 
 static void kb_com1_put_raw(char c)
 {
-    kb_com1_wait_tx_empty();
-    kb_outb(KB_X86_64_COM1_BASE + KB_COM1_THR, (uint8_t)c);
+    uint16_t base = kb_com1_base();
+
+    if (base == 0U)
+        return;
+    kb_com1_wait_tx_empty(base);
+    kb_outb((uint16_t)(base + KB_COM1_THR), (uint8_t)c);
 }
 
 void kb_debug_putc(char c)

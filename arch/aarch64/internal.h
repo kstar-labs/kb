@@ -16,11 +16,14 @@
 #define KB_AARCH64_AP_MAILBOX_ENTRY_OFF     16U
 #define KB_AARCH64_AP_MAILBOX_ARG_OFF       24U
 
-/* PSCI 0.2+ 标准 function IDs；FDT /psci 属性可覆盖部分条目。 */
+/* PSCI 0.2+ 标准 function IDs。 */
 #define KB_AARCH64_PSCI_VERSION_FN      0x84000000ULL
 #define KB_AARCH64_PSCI_CPU_ON_FN       0xC4000003ULL
 #define KB_AARCH64_PSCI_SYSTEM_OFF_FN   0x84000008ULL
 #define KB_AARCH64_PSCI_SYSTEM_RESET_FN 0x84000009ULL
+
+/* 初始 MMU 页表池容量：每个 1 GiB 窗口一张 L2 表。 */
+#define KB_AARCH64_MMU_MAX_L2_TABLES 16U
 
 /* CPU setup 的返回值。 */
 #define KB_AARCH64_SETUP_STAY    0U
@@ -54,34 +57,6 @@ STATIC_ASSERT(offsetof(struct kb_aarch64_ap_mailbox, entry) ==
 STATIC_ASSERT(offsetof(struct kb_aarch64_ap_mailbox, arg) ==
                   KB_AARCH64_AP_MAILBOX_ARG_OFF,
               "AArch64 AP mailbox arg offset");
-
-/* 最小 FDT 解析结果。memory_regions/cpus 由调用方提供存储。 */
-struct kb_aarch64_fdt_info {
-    uint64_t total_size;
-    const char *cmdline;
-    const char *model;
-    const char *compatible;
-    uint32_t psci_method; /* enum kb_aarch64_psci_method */
-    uint32_t psci_present;
-    uint64_t psci_cpu_on;
-    uint64_t psci_system_off;
-    uint64_t psci_system_reset;
-    uint32_t cpu_count;
-    uint32_t memory_count;
-};
-
-enum kb_aarch64_fdt_status {
-    KB_AARCH64_FDT_OK = 0,
-    KB_AARCH64_FDT_BAD_MAGIC,
-    KB_AARCH64_FDT_TRUNCATED,
-    KB_AARCH64_FDT_TOO_MANY_REGIONS,
-    KB_AARCH64_FDT_MALFORMED
-};
-
-enum kb_aarch64_fdt_status kb_aarch64_fdt_parse(
-    const void *fdt, struct kb_memory_region *regions, uint32_t region_cap,
-    struct kb_cpu_info *cpus, uint32_t cpu_cap,
-    struct kb_aarch64_fdt_info *info);
 
 /* 汇编写入的启动状态/栈/向量符号。 */
 extern uint64_t kb_aarch64_saved_dtb;

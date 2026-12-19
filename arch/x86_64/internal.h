@@ -19,8 +19,6 @@
 
 #define KB_X86_64_LAPIC_BASE 0xFEE00000U
 
-#define KB_X86_64_COM1_BASE 0x3F8U
-
 #ifndef __ASSEMBLER__
 
 #include "kb/kb.h"
