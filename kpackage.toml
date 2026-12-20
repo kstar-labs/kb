@@ -6,6 +6,9 @@ contract = "kb-1"
 repository = "https://github.com/kstar-labs/kb"
 include = ["include"]
 
+[build]
+sources = ["kpm/kb_impl.c"]
+
 [generate]
 argv = ["make", "single-header"]
 version = "0.4.0"
